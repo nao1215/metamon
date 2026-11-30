@@ -20,7 +20,10 @@
     find_executable/1,
     run_command/4,
     run_inheriting/2,
-    measure_coverage/0
+    measure_coverage/0,
+    progress_start/0,
+    progress_mark/2,
+    progress_end/0
 ]).
 
 now_microseconds() ->
@@ -252,3 +255,41 @@ measure_coverage() ->
             io:format(standard_error, "~p~n", [{Class, Reason, Stacktrace}]),
             halt(2)
     end.
+
+%% Progress of a mutation run as one mark per mutant, wrapped at the width of
+%% the terminal. Workers print from processes of their own, so the column is
+%% a counter they all update.
+progress_start() ->
+    Terminal = case io:getopts(standard_io) of
+        Options when is_list(Options) ->
+            proplists:get_value(terminal, Options, false);
+        _ -> false
+    end,
+    Width = case io:columns() of
+        {ok, Columns} when Columns >= 20 -> Columns;
+        _ -> 80
+    end,
+    Color = os:getenv("NO_COLOR", "") =:= "",
+    persistent_term:put(metamon_progress, {Width, Color, atomics:new(1, [])}),
+    Terminal =:= true.
+
+progress_mark(Mark, Color) ->
+    {Width, Colored, Column} = persistent_term:get(metamon_progress),
+    Painted = case {Colored, Color} of
+        {true, <<_, _/binary>>} -> [<<"\e[">>, Color, <<"m">>, Mark, <<"\e[0m">>];
+        _ -> Mark
+    end,
+    Text = case atomics:add_get(Column, 1, 1) rem Width of
+        0 -> [Painted, <<"\n">>];
+        _ -> Painted
+    end,
+    io:put_chars(Text),
+    nil.
+
+progress_end() ->
+    {Width, _, Column} = persistent_term:get(metamon_progress),
+    case atomics:get(Column, 1) rem Width of
+        0 -> ok;
+        _ -> io:put_chars(<<"\n">>)
+    end,
+    nil.

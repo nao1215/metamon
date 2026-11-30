@@ -1,8 +1,8 @@
 # Mutation testing
 
-`gleam run -m metamon/mutation` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs `gleam test --target erlang` in a copy of the project. A mutant the tests still pass with has survived: the behaviour it changed is not checked by any test.
+`gleam run -m metamon/mutation` changes one operator, `!` or boolean literal in a module under `src/` at a time and runs the tests in a copy of the project. A mutant the tests still pass with has survived: the behaviour it changed is not checked by any test.
 
-Add metamon as a dev dependency and run it from the project root. It runs on the Erlang target and needs `timeout` from GNU coreutils (`gtimeout` on macOS).
+Add metamon as a dev dependency and run it from the project root. It runs on the Erlang target and needs `erl` and `timeout` from GNU coreutils (`gtimeout` on macOS).
 
 ## What changes
 
@@ -11,6 +11,25 @@ Add metamon as a dev dependency and run it from the project root. It runs on the
 - `+` and `-` swapped, `*` and `/` swapped, `%` changed to `*`, for integers and floats
 
 Pipes, string concatenation, patterns, strings and bit array options are left alone.
+
+## How a mutant runs
+
+Before the first mutant, `run` runs each test function alone with the lines of every module under `src/` counted, and records which tests reach which line and how long each took. The copies of the project share this work, one part each. Then, for each mutant:
+
+1. The copy is compiled with `gleam build`.
+2. The tests that reach the mutated line run in a fresh `erl`, fastest first, and the run stops at the first test that fails. That test runs once more alone in another fresh `erl`, and the mutant is killed when it fails again, so a test that only fails after other tests does not count.
+3. Otherwise the mutant runs `gleam test --target erlang`: when those tests pass, when one runs four times as long as it took alone (and at least two seconds), and when no test is known to reach the line. It lives only when the whole suite passes.
+
+Every mutant that counts as lived has passed the whole suite, so the map changes only how soon a mutant is killed. On a line that spans several lines the runtime counts the line the expression starts on, so a mutant on a line that is not counted takes the tests of the counted line before it. A test is an exported function whose name ends in `_test`; an eunit generator (`_test_`) runs only in the whole suite. A test that fails when it runs alone is named on the output and left out of the map. When the map cannot be made, every mutant runs the whole suite and the output says why.
+
+On a terminal, each mutant prints one mark when it finishes: `.` killed, `L` lived, `T` timed out and `x` did not compile, colored unless `NO_COLOR` is set, and the survivors are listed at the end. Elsewhere, such as in CI, each mutant prints one line.
+
+```text
+19 mutants in 2 modules
+mapped 1017 tests to the lines they reach in 102s
+...................
+score 100.0%: 19 killed, 0 lived, 0 timed out, 0 did not compile
+```
 
 ## Commands
 
@@ -39,9 +58,9 @@ The score is (killed + timed out) / (killed + timed out + lived); a mutant that 
 
 Some survivors cannot be killed, because the change gives the same output (`x < 0` and `x <= 0` where `x` is never 0). Recording them in the baseline lets a pull request mutate only the modules it changes and still fail on a new survivor. A survivor is matched by module, function, mutator, line text and its column in that text, so moving code to another line does not make it new.
 
-A survivor is run two more times and counts only when it lives every time, because property tests draw new inputs on each run. Each mutant may run for four times as long as the tests take without a mutation, and at least a minute; one that runs longer counts as killed.
+A survivor is run two more times and counts only when it lives every time, because property tests draw new inputs on each run. A run of the whole suite may take four times as long as the tests take without a mutation, and at least a minute; a mutant that runs longer counts as timed out.
 
-Each copy is compiled with `gleam build` first, and then the test run has `+hmax 33554432 +hmaxib true` added to `ERL_ZFLAGS`, so a process that grows past 256 MiB, binaries included, is killed and the mutant counts as killed. Without the limit, a mutant that makes a test allocate without end can fill the memory of a CI runner before the timeout ends it. A test process that recurses without end still grows to about 3.5 GB before the kill. The compiler runs without the limit, because it needs more than 256 MiB for a large module. If a test needs more than 256 MiB in one process, the run without a mutation fails and the output says so.
+Each copy is compiled with `gleam build` first, and then each test run has `+hmax 33554432 +hmaxib true` added to `ERL_ZFLAGS`, so a process that grows past 256 MiB, binaries included, is killed and the mutant counts as killed. Without the limit, a mutant that makes a test allocate without end can fill the memory of a CI runner before the timeout ends it. A test process that recurses without end still grows to about 3.5 GB before the kill. The compiler runs without the limit, because it needs more than 256 MiB for a large module. If a test needs more than 256 MiB in one process, the run without a mutation fails and the output says so.
 
 ## Line coverage
 
