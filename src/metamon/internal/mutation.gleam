@@ -479,10 +479,7 @@ fn run(
     write_results(Results(files:, excluded: exclude, shard:, rows:)),
   )
   case runner.dots {
-    True ->
-      rows
-      |> list.filter(fn(row) { row.status == Lived })
-      |> list.each(fn(row) { io.println(row_line(row)) })
+    True -> list.each(survivor_lines(rows), io.println)
     False -> Nil
   }
   io.println(summary_line(rows))
@@ -546,7 +543,8 @@ fn map_tests(
     Ok(mapping) -> {
       io.println(mapped_line(
         dict.size(mapping.map.tests),
-        monotonic_milliseconds() - started,
+        started,
+        monotonic_milliseconds(),
       ))
       Some(mapping)
     }
@@ -557,7 +555,18 @@ fn map_tests(
   }
 }
 
-fn mapped_line(tests: Int, milliseconds: Int) -> String {
+/// The line that lists the survivors after the marks, one per survivor.
+pub fn survivor_lines(rows: List(Row)) -> List(String) {
+  rows
+  |> list.filter(fn(row) { row.status == Lived })
+  |> list.map(row_line)
+}
+
+/// The line that reports the map: how many tests it holds and how many
+/// whole seconds making it took, from `started` to `finished` in
+/// milliseconds.
+pub fn mapped_line(tests: Int, started: Int, finished: Int) -> String {
+  let milliseconds = finished - started
   "mapped "
   <> int.to_string(tests)
   <> " tests to the lines they reach in "
@@ -574,6 +583,28 @@ fn describe_map(failure: MapFailure) -> String {
   }
 }
 
+/// `path`, which is inside `directory`, relative to `directory`.
+pub fn relative_to(path: String, directory: String) -> String {
+  string.drop_start(path, string.length(directory) + 1)
+}
+
+/// Seconds a share of the map may take: ten times the whole suite, since
+/// counted code runs slower and each test runs in a process of its own.
+pub fn map_timeout(suite_seconds: Int) -> Int {
+  suite_seconds * 10
+}
+
+/// What the exit status of `metamon_tests:map/0` says: `Ok(False)` when
+/// every test passed alone, `Ok(True)` when one failed alone and was left
+/// out of the map, and `Error(Nil)` when the map was not written.
+pub fn map_status(status: Int) -> Result(Bool, Nil) {
+  case status {
+    0 -> Ok(False)
+    10 -> Ok(True)
+    _ -> Error(Nil)
+  }
+}
+
 /// The mapping without its map yet, and the arguments of
 /// `metamon_tests:map/0` after the share: the modules to measure, `--` and
 /// the test modules.
@@ -584,7 +615,7 @@ fn prepare_map(
   let files = fn(directory) {
     simplifile.get_files(project <> "/" <> directory)
     |> result.replace_error(NotReadable(directory))
-    |> result.map(list.map(_, string.drop_start(_, string.length(project) + 1)))
+    |> result.map(list.map(_, relative_to(_, project)))
   }
   use manifest <- result.try(
     simplifile.read(project <> "/gleam.toml")
@@ -630,25 +661,33 @@ fn map_share(
   )
   let arguments =
     list.flatten([
-      ["--kill-after=10", int.to_string(timeout * 10), mapping.erl, "-noshell"],
+      [
+        "--kill-after=10",
+        int.to_string(map_timeout(timeout)),
+        mapping.erl,
+        "-noshell",
+      ],
       ["-pa", ..mapping.paths],
       ["-eval", "metamon_tests:map().", "-extra", map_path, mapping.package],
       [int.to_string(share), int.to_string(shares), ..rest],
     ])
-  case run_command(timeout_command, arguments, in: project, with: []) {
-    // 10: a test failed when it ran alone. The map leaves it out, so the
-    // mutants it reaches run the other tests and then the whole suite.
-    Ok(#(status, output)) if status == 0 || status == 10 -> {
-      case status {
-        10 -> io.println(output)
-        _ -> Nil
-      }
-      simplifile.read(project <> "/" <> map_path)
-      |> result.replace_error(NotReadable(map_path))
-    }
-    Ok(#(_, output)) -> Error(MappingFailed(output:))
-    Error(Nil) -> Error(MappingFailed(output: timeout_command <> " not found"))
+  use #(status, output) <- result.try(
+    run_command(timeout_command, arguments, in: project, with: [])
+    |> result.replace_error(MappingFailed(
+      output: timeout_command <> " not found",
+    )),
+  )
+  use failed_alone <- result.try(
+    map_status(status) |> result.replace_error(MappingFailed(output:)),
+  )
+  // A test that failed alone is left out of the map, so the mutants it
+  // reaches run the other tests and then the whole suite.
+  case failed_alone {
+    True -> io.println(output)
+    False -> Nil
   }
+  simplifile.read(project <> "/" <> map_path)
+  |> result.replace_error(NotReadable(map_path))
 }
 
 /// Runs the tests once without a mutation and returns the timeout for each
@@ -867,7 +906,7 @@ fn run_tests(
 
 /// The test `metamon_tests:run/0` names on the last line of its output when
 /// one fails.
-fn failed_test(output: String, tests: List(TestCase)) -> Option(TestCase) {
+pub fn failed_test(output: String, tests: List(TestCase)) -> Option(TestCase) {
   let last =
     string.split(output, "\n")
     |> list.map(string.trim)

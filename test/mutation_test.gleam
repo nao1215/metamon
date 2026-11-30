@@ -7,6 +7,7 @@ import gleam/bool
 import gleam/dict
 import gleam/int
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/string
 import metamon
 import metamon/generator
@@ -14,6 +15,7 @@ import metamon/internal/mutant
 import metamon/internal/mutation.{
   CompileError, Killed, Lived, Part, Results, Row, Summary, TimedOut, Whole,
 }
+import metamon/internal/test_map
 import simplifile
 
 fn mutators(source: String) -> List(String) {
@@ -854,4 +856,52 @@ pub fn the_measuring_erl_counts_each_branch_test() {
   assert string.contains(counts, "coverage_fixture\t5\t1\n")
   assert string.contains(counts, "coverage_fixture\t6\t0\n")
   assert string.contains(counts, "coverage_fixture\t7\t1\n")
+}
+
+// Running the tests that reach a mutant -------------------------------------
+
+pub fn only_survivors_are_listed_after_the_marks_test() {
+  let rows = [row(1, 0, Killed), row(2, 4, Lived), row(3, 0, TimedOut)]
+  assert mutation.survivor_lines(rows) == ["LIVED src/a.gleam:2 + -> -"]
+}
+
+pub fn the_map_line_gives_whole_seconds_test() {
+  assert mutation.mapped_line(383, 1000, 3999)
+    == "mapped 383 tests to the lines they reach in 2s"
+}
+
+pub fn a_path_in_a_copy_is_made_relative_to_it_test() {
+  assert mutation.relative_to(
+      "build/mutation/work/w0/src/a.gleam",
+      "build/mutation/work/w0",
+    )
+    == "src/a.gleam"
+}
+
+pub fn a_share_of_the_map_gets_ten_times_the_suite_test() {
+  assert mutation.map_timeout(60) == 600
+}
+
+pub fn the_map_status_says_whether_a_test_failed_alone_test() {
+  assert mutation.map_status(0) == Ok(False)
+  assert mutation.map_status(10) == Ok(True)
+  assert mutation.map_status(1) == Error(Nil)
+  assert mutation.map_status(2) == Error(Nil)
+}
+
+pub fn the_failed_test_is_read_from_the_last_line_test() {
+  let fast =
+    test_map.TestCase(module: "m_test", function: "fast_test", microseconds: 1)
+  let slow =
+    test_map.TestCase(
+      module: "m_test",
+      function: "slow_test",
+      microseconds: 1_000_000,
+    )
+  let tests = [fast, slow]
+  assert mutation.failed_test("m_test:slow_test:4000\n\n", tests) == Some(slow)
+  assert mutation.failed_test("noise\nm_test:fast_test:2000\n", tests)
+    == Some(fast)
+  assert mutation.failed_test("m_test:fast_test:2000\nnoise\n", tests) == None
+  assert mutation.failed_test("", tests) == None
 }
