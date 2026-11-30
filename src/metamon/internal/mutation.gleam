@@ -10,11 +10,13 @@ import gleam/int
 import gleam/io
 import gleam/json
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/result
 import gleam/set
 import gleam/string
 import metamon/internal/mutant.{type Mutant}
+import metamon/internal/test_map.{type TestCase, type TestMap}
 import simplifile
 
 const results_path: String = "build/mutation/results.json"
@@ -28,6 +30,9 @@ const start_marker: String = "<!-- mutation:start -->"
 const end_marker: String = "<!-- mutation:end -->"
 
 const work_root: String = "build/mutation/work"
+
+/// Where `metamon_tests:map/0` writes the tests each line runs, in the copy.
+const map_path: String = "build/mutation-tests.tsv"
 
 const counts_path: String = "build/coverage/counts.tsv"
 
@@ -130,7 +135,9 @@ pub const usage: String =
 
   run [--workers N] [--shard K/N] [--exclude FILE]... [FILE]...
       Mutate the given modules, or every module under src/, and write
-      build/mutation/results.json. With --shard K/N, run only part K of N.
+      build/mutation/results.json. Each mutant runs the tests that reach its
+      line, then the whole suite if it lives. With --shard K/N, run only
+      part K of N.
   list [--shard K/N] [--exclude FILE]... [FILE]...
       Print the mutants without running them.
   merge FILE...
@@ -444,22 +451,243 @@ fn run(
     }),
   )
   use timeout <- result.try(measure_unmutated(projects, timeout_command))
-  use rows <- result.try(
+  let mapping = case mutants {
+    [] -> None
+    _ -> map_tests(projects, timeout_command, timeout)
+  }
+  let runner =
+    Runner(timeout_command:, timeout:, mapping:, dots: progress_start())
+  let ran =
     list.index_map(projects, fn(project, worker) { #(worker, project) })
     |> parallel_map(fn(pair) {
       let #(worker, project) = pair
       share(mutants, of: workers, for: worker)
-      |> list.try_map(run_mutant(project, _, sources, timeout_command, timeout))
+      |> list.try_map(run_mutant(project, _, sources, runner))
     })
     |> result.all
-    |> result.map(fn(rows) { list.flatten(rows) |> sort_rows }),
+  // The row of marks is closed before anything else is printed, an error
+  // included.
+  case runner.dots {
+    True -> progress_end()
+    False -> Nil
+  }
+  use rows <- result.try(
+    result.map(ran, fn(rows) { list.flatten(rows) |> sort_rows }),
   )
   use _ <- result.try(delete_if_present(work_root))
   use _ <- result.map(
     write_results(Results(files:, excluded: exclude, shard:, rows:)),
   )
+  case runner.dots {
+    True -> list.each(survivor_lines(rows), io.println)
+    False -> Nil
+  }
   io.println(summary_line(rows))
   0
+}
+
+/// What every mutant of a run shares: the timeout command, the seconds the
+/// whole suite may take, the tests each line runs, and whether the progress
+/// is drawn as dots.
+type Runner {
+  Runner(
+    timeout_command: String,
+    timeout: Int,
+    mapping: Option(Mapping),
+    dots: Bool,
+  )
+}
+
+/// The tests that reach each line, and how to run some of them in a copy.
+type Mapping {
+  Mapping(erl: String, package: String, paths: List(String), map: TestMap)
+}
+
+type MapFailure {
+  NoErl
+  NoPackage
+  NotReadable(path: String)
+  MappingFailed(output: String)
+}
+
+/// Runs each test alone in the first copy with its lines measured, so that a
+/// mutant runs only the tests that reach it. When the tests cannot be
+/// mapped, it says why and every mutant runs the whole suite.
+fn map_tests(
+  projects: List(String),
+  timeout_command: String,
+  timeout: Int,
+) -> Option(Mapping) {
+  use first <- option.then(list.first(projects) |> option.from_result)
+  let started = monotonic_milliseconds()
+  let mapped = {
+    use #(mapping, arguments) <- result.try(prepare_map(first))
+    let shares = list.length(projects)
+    use texts <- result.map(
+      list.index_map(projects, fn(project, share) { #(project, share) })
+      |> parallel_map(fn(pair) {
+        map_share(
+          pair.0,
+          pair.1,
+          shares,
+          #(mapping, arguments),
+          timeout_command,
+          timeout,
+        )
+      })
+      |> result.all,
+    )
+    Mapping(..mapping, map: test_map.parse(string.concat(texts)))
+  }
+  case mapped {
+    Ok(mapping) -> {
+      io.println(mapped_line(
+        dict.size(mapping.map.tests),
+        started,
+        monotonic_milliseconds(),
+      ))
+      Some(mapping)
+    }
+    Error(failure) -> {
+      io.println("every mutant runs the whole suite: " <> describe_map(failure))
+      None
+    }
+  }
+}
+
+/// The line that lists the survivors after the marks, one per survivor.
+pub fn survivor_lines(rows: List(Row)) -> List(String) {
+  rows
+  |> list.filter(fn(row) { row.status == Lived })
+  |> list.map(row_line)
+}
+
+/// The line that reports the map: how many tests it holds and how many
+/// whole seconds making it took, from `started` to `finished` in
+/// milliseconds.
+pub fn mapped_line(tests: Int, started: Int, finished: Int) -> String {
+  let milliseconds = finished - started
+  "mapped "
+  <> int.to_string(tests)
+  <> " tests to the lines they reach in "
+  <> int.to_string(milliseconds / 1000)
+  <> "s"
+}
+
+fn describe_map(failure: MapFailure) -> String {
+  case failure {
+    NoErl -> "erl is not on PATH"
+    NoPackage -> "gleam.toml has no name"
+    NotReadable(path:) -> "cannot read " <> path
+    MappingFailed(output:) -> "mapping the tests failed\n" <> output
+  }
+}
+
+/// `path`, which is inside `directory`, relative to `directory`.
+pub fn relative_to(path: String, directory: String) -> String {
+  string.drop_start(path, string.length(directory) + 1)
+}
+
+/// Seconds a share of the map may take: ten times the whole suite, since
+/// counted code runs slower and each test runs in a process of its own.
+pub fn map_timeout(suite_seconds: Int) -> Int {
+  suite_seconds * 10
+}
+
+/// What the exit status of `metamon_tests:map/0` says: `Ok(False)` when
+/// every test passed alone, `Ok(True)` when one failed alone and was left
+/// out of the map, and `Error(Nil)` when the map was not written.
+pub fn map_status(status: Int) -> Result(Bool, Nil) {
+  case status {
+    0 -> Ok(False)
+    10 -> Ok(True)
+    _ -> Error(Nil)
+  }
+}
+
+/// The mapping without its map yet, and the arguments of
+/// `metamon_tests:map/0` after the share: the modules to measure, `--` and
+/// the test modules.
+fn prepare_map(
+  project: String,
+) -> Result(#(Mapping, List(String)), MapFailure) {
+  use erl <- result.try(find_executable("erl") |> result.replace_error(NoErl))
+  let files = fn(directory) {
+    simplifile.get_files(project <> "/" <> directory)
+    |> result.replace_error(NotReadable(directory))
+    |> result.map(list.map(_, relative_to(_, project)))
+  }
+  use manifest <- result.try(
+    simplifile.read(project <> "/gleam.toml")
+    |> result.replace_error(NotReadable("gleam.toml")),
+  )
+  use package <- result.try(
+    package_name(manifest) |> result.replace_error(NoPackage),
+  )
+  use sources <- result.try(files("src"))
+  use tests <- result.try(files("test"))
+  use packages <- result.try(
+    simplifile.read_directory(project <> "/" <> erlang_build)
+    |> result.replace_error(NotReadable(erlang_build)),
+  )
+  let paths =
+    list.sort(packages, string.compare)
+    |> list.map(fn(name) { erlang_build <> "/" <> name <> "/ebin" })
+  let measured =
+    list.filter(sources, string.ends_with(_, ".gleam"))
+    |> list.map(module_name(_, in: "src/"))
+  Ok(#(
+    Mapping(erl:, package:, paths:, map: test_map.parse("")),
+    list.append(measured, ["--", ..list.filter_map(tests, test_module)]),
+  ))
+}
+
+/// Builds `project` and maps share `share` of `shares` of the tests in it.
+fn map_share(
+  project: String,
+  share: Int,
+  shares: Int,
+  arguments: #(Mapping, List(String)),
+  timeout_command: String,
+  timeout: Int,
+) -> Result(String, MapFailure) {
+  let #(mapping, rest) = arguments
+  use _ <- result.try(
+    case gleam_in(project, "build", timeout_command, timeout, []) {
+      Ok(#(0, _)) -> Ok(Nil)
+      Ok(#(_, output)) -> Error(MappingFailed(output:))
+      Error(Nil) -> Error(MappingFailed(output: "gleam is not on PATH"))
+    },
+  )
+  let arguments =
+    list.flatten([
+      [
+        "--kill-after=10",
+        int.to_string(map_timeout(timeout)),
+        mapping.erl,
+        "-noshell",
+      ],
+      ["-pa", ..mapping.paths],
+      ["-eval", "metamon_tests:map().", "-extra", map_path, mapping.package],
+      [int.to_string(share), int.to_string(shares), ..rest],
+    ])
+  use #(status, output) <- result.try(
+    run_command(timeout_command, arguments, in: project, with: [])
+    |> result.replace_error(MappingFailed(
+      output: timeout_command <> " not found",
+    )),
+  )
+  use failed_alone <- result.try(
+    map_status(status) |> result.replace_error(MappingFailed(output:)),
+  )
+  // A test that failed alone is left out of the map, so the mutants it
+  // reaches run the other tests and then the whole suite.
+  case failed_alone {
+    True -> io.println(output)
+    False -> Nil
+  }
+  simplifile.read(project <> "/" <> map_path)
+  |> result.replace_error(NotReadable(map_path))
 }
 
 /// Runs the tests once without a mutation and returns the timeout for each
@@ -563,8 +791,7 @@ fn run_mutant(
   project: String,
   mutant: Mutant,
   sources: Dict(String, String),
-  timeout_command: String,
-  timeout: Int,
+  runner: Runner,
 ) -> Result(Row, MutationError) {
   let path = project <> "/" <> mutant.file
   let applied = {
@@ -578,32 +805,152 @@ fn run_mutant(
     Error(Nil) -> Ok(CompileError)
     Ok(#(original, mutated)) -> {
       use _ <- result.try(write_file(path, mutated))
-      let status =
-        retry_while_lived(retries, fn(_) {
-          test_in(project, timeout_command, timeout).0
-        })
+      let status = mutant_status(project, mutant, runner)
       use _ <- result.map(write_file(path, original))
       status
     }
   })
-  io.println(
-    status_name(status)
-    <> " "
-    <> mutant.file
-    <> ":"
-    <> int.to_string(mutant.line)
-    <> " "
-    <> mutant.mutator,
-  )
-  Row(
-    file: mutant.file,
-    line: mutant.line,
-    column: mutant.column,
-    function: mutant.function,
-    mutator: mutant.mutator,
-    text: mutant.text,
-    status:,
-  )
+  let row =
+    Row(
+      file: mutant.file,
+      line: mutant.line,
+      column: mutant.column,
+      function: mutant.function,
+      mutator: mutant.mutator,
+      text: mutant.text,
+      status:,
+    )
+  case runner.dots {
+    True -> progress_mark(status_mark(status), status_color(status))
+    False -> io.println(row_line(row))
+  }
+  row
+}
+
+/// Runs the tests that reach the mutant first, fastest first and stopping at
+/// the first failure. A mutant they let live, or one that no test is known
+/// to reach, runs the whole suite, and lives only when it passes that every
+/// time.
+fn mutant_status(project: String, mutant: Mutant, runner: Runner) -> Status {
+  let whole = fn() {
+    retry_while_lived(retries, fn(_) {
+      test_in(project, runner.timeout_command, runner.timeout).0
+    })
+  }
+  let covering = case runner.mapping {
+    None -> []
+    Some(mapping) ->
+      test_map.covering(
+        mapping.map,
+        module_name(mutant.file, in: "src/"),
+        mutant.line,
+      )
+  }
+  case runner.mapping, covering {
+    Some(mapping), [_, ..] ->
+      run_covering(project, mapping, covering, runner)
+      |> option.lazy_unwrap(whole)
+    _, _ -> whole()
+  }
+}
+
+/// Builds the copy and runs `tests` in it. A test that fails is run again
+/// alone in a fresh `erl`, so that a test that only fails after the others
+/// does not kill the mutant; the mutant is killed when it fails both times.
+/// `None` means the whole suite decides: none of the tests failed, one ran
+/// past its time, which only says the mutant is slower, or they could not be
+/// run.
+fn run_covering(
+  project: String,
+  mapping: Mapping,
+  tests: List(TestCase),
+  runner: Runner,
+) -> Option(Status) {
+  case gleam_in(project, "build", runner.timeout_command, runner.timeout, []) {
+    Ok(#(0, _)) ->
+      case run_tests(project, mapping, tests, runner) {
+        Ok(#(10, output)) -> {
+          use failed <- option.then(failed_test(output, tests))
+          case run_tests(project, mapping, [failed], runner) {
+            Ok(#(10, _)) -> Some(Killed)
+            _ -> None
+          }
+        }
+        _ -> None
+      }
+    Ok(#(124, _)) | Ok(#(137, _)) -> Some(TimedOut)
+    _ -> Some(CompileError)
+  }
+}
+
+/// Runs `tests` with `metamon_tests:run/0`, for no longer than the whole
+/// suite may take.
+fn run_tests(
+  project: String,
+  mapping: Mapping,
+  tests: List(TestCase),
+  runner: Runner,
+) -> Result(#(Int, String), Nil) {
+  let seconds = int.min(test_map.run_timeout(tests), runner.timeout)
+  let arguments =
+    list.flatten([
+      ["--kill-after=10", int.to_string(seconds), mapping.erl, "-noshell"],
+      ["-pa", ..mapping.paths],
+      ["-eval", "metamon_tests:run().", "-extra", mapping.package],
+      test_map.run_arguments(tests),
+    ])
+  run_command(runner.timeout_command, arguments, in: project, with: [
+    #("ERL_ZFLAGS", test_flags()),
+  ])
+}
+
+/// The test `metamon_tests:run/0` names on the last line of its output when
+/// one fails.
+pub fn failed_test(output: String, tests: List(TestCase)) -> Option(TestCase) {
+  let last =
+    string.split(output, "\n")
+    |> list.map(string.trim)
+    |> list.filter(fn(line) { line != "" })
+    |> list.last
+  {
+    use line <- result.try(last)
+    list.find(tests, fn(test_case) {
+      test_map.run_arguments([test_case]) == [line]
+    })
+  }
+  |> option.from_result
+}
+
+fn row_line(row: Row) -> String {
+  status_name(row.status)
+  <> " "
+  <> row.file
+  <> ":"
+  <> int.to_string(row.line)
+  <> " "
+  <> row.mutator
+}
+
+/// The character a mutant gets in the dots: a dot for a killed one, so the
+/// mutants to look at stand out.
+fn status_mark(status: Status) -> String {
+  case status {
+    Killed -> "."
+    Lived -> "L"
+    TimedOut -> "T"
+    CompileError -> "x"
+  }
+}
+
+/// The color of each mark: green for killed, bold red for lived and yellow
+/// for timed out.
+fn status_color(status: Status) -> String {
+  case status {
+    Killed -> "32"
+    Lived -> "1;31"
+    TimedOut -> "33"
+    CompileError -> ""
+  }
 }
 
 /// Runs `attempt` (with the attempt number, from 0) until a mutant does not
@@ -628,15 +975,11 @@ fn test_in(
   timeout_command: String,
   timeout: Int,
 ) -> #(Status, String) {
-  let flags = case getenv("ERL_ZFLAGS") {
-    Ok(flags) -> flags <> " " <> test_emulator_flags
-    Error(Nil) -> test_emulator_flags
-  }
   case gleam_in(project, "build", timeout_command, timeout, []) {
     Ok(#(0, _)) ->
       case
         gleam_in(project, "test", timeout_command, timeout, [
-          #("ERL_ZFLAGS", flags),
+          #("ERL_ZFLAGS", test_flags()),
         ])
       {
         Ok(#(0, output)) -> #(Lived, output)
@@ -668,6 +1011,15 @@ fn gleam_in(
     "erlang",
   ]
   run_command(timeout_command, arguments, in: project, with: environment)
+}
+
+/// `ERL_ZFLAGS` for a test run: the variable of this process, if set, with
+/// `test_emulator_flags` added.
+fn test_flags() -> String {
+  case getenv("ERL_ZFLAGS") {
+    Ok(flags) -> flags <> " " <> test_emulator_flags
+    Error(Nil) -> test_emulator_flags
+  }
 }
 
 /// A failed `gleam test` that never ran a test did not compile.
@@ -1457,3 +1809,20 @@ fn run_inheriting(
 @external(erlang, "metamon_ffi", "getenv")
 @external(javascript, "../../metamon_ffi.mjs", "getenv")
 fn getenv(name: String) -> Result(String, Nil)
+
+/// Whether the progress of a run is drawn as dots: standard output is a
+/// terminal. Sets up the column count the marks wrap at.
+@external(erlang, "metamon_ffi", "progress_start")
+@external(javascript, "../../metamon_ffi.mjs", "progress_start")
+fn progress_start() -> Bool
+
+/// Prints one mark, in the SGR color `color` unless it is empty or NO_COLOR
+/// is set, and starts a new line at the terminal width.
+@external(erlang, "metamon_ffi", "progress_mark")
+@external(javascript, "../../metamon_ffi.mjs", "progress_mark")
+fn progress_mark(mark: String, color: String) -> Nil
+
+/// Ends the open line of marks.
+@external(erlang, "metamon_ffi", "progress_end")
+@external(javascript, "../../metamon_ffi.mjs", "progress_end")
+fn progress_end() -> Nil

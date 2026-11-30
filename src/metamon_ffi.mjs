@@ -111,3 +111,17 @@ export function run_command(_executable, _arguments, _directory, _environment) {
 export function run_inheriting(_executable, _arguments) {
   return new ErrorResult(undefined);
 }
+
+// Mutation testing runs on the Erlang target only; these keep the module
+// compiling for JavaScript.
+export function progress_start() {
+  return false;
+}
+
+export function progress_mark(_mark, _color) {
+  return undefined;
+}
+
+export function progress_end() {
+  return undefined;
+}

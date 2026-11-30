@@ -155,7 +155,14 @@ Further documentation can be found at <https://hexdocs.pm/metamon>.
 
 ## Mutation testing
 
-`gleam run -m metamon/mutation` checks the tests themselves. It changes one operator, `!` or boolean literal in a module at a time and runs `gleam test --target erlang` in a copy of the project; if the tests still pass, no test checks the behaviour that changed. See [Mutation testing](https://hexdocs.pm/metamon/mutation.html) for the commands and for running it on pull requests.
+`gleam run -m metamon/mutation` checks the tests themselves. It changes one operator, `!` or boolean literal in a module at a time and runs the tests in a copy of the project; if they still pass, no test checks the behaviour that changed. Before the first mutant it records which tests reach each line, so a mutant runs only those tests, fastest first, and the whole suite only when they let it live.
+
+```sh
+gleam run -m metamon/mutation -- run --workers 4
+gleam run -m metamon/mutation -- gate
+```
+
+`gate` fails on a survivor that `doc/mutation/baseline.json` does not list, so a pull request can mutate only the modules it changes. `coverage` writes the lines the tests reach to `build/coverage/lcov.info`. See [Mutation testing](https://hexdocs.pm/metamon/mutation.html) for every command and for running it on pull requests.
 
 ## Verifying releases
 
