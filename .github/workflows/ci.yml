@@ -46,6 +46,8 @@ jobs:
           gleam-version: "1.x"
       - run: just deps
       - run: just lint
+      - name: Public API snapshot
+        run: python3 scripts/public_api.py check
       # After editing any workflow, regenerate actions.lock with
       # `python3 .github/scripts/lock_actions.py` (needs
       # `gh extension install github/gh-actions-lock --pin v0.4.1`).

@@ -1,0 +1,87 @@
+// Public API of metamon, from `gleam export package-interface`.
+// Regenerate with `python3 scripts/public_api.py update` and review the diff:
+// a removed or changed line breaks callers, and so does a new constructor.
+
+module metamon
+  type Config
+    Config(runs: Int, seed: gleam/option.Option(Int), max_size: Int, shrink_limit: Int, max_edges: Int, regression_file: gleam/option.Option(String), output: Output)
+  type Morph(a, b)
+    Morph(name: String, transform: Transform(a), relation: Relation(b))
+    Equivariant(name: String, input: Transform(a), output: Transform(b), relation: Relation(b))
+  type Output
+    Text
+    Json
+  type Relation(a)
+    Relation(name: String, holds: fn(a, a) -> Bool)
+  type Transform(a)
+    Transform(name: String, apply: fn(a) -> a)
+  fn annotate(label: String, value: a) -> Nil
+  fn approximately(within: Float) -> Relation(Float)
+  fn assert_morph(a, Morph(a, b), fn(a) -> b) -> Nil
+  fn classify(label: String, when: Bool) -> Nil
+  fn commutativity_of(name: String) -> Morph(#(a, a), b)
+  fn cover(at_least: Float, label: String, when: Bool) -> Nil
+  fn default_config() -> Config
+  fn equal() -> Relation(a)
+  fn equivalent_under(name: String, via: fn(a) -> b) -> Relation(a)
+  fn forall(metamon/generator.Generator(a), fn(a) -> Nil) -> Nil
+  fn forall_morph(metamon/generator.Generator(a), List(Morph(a, b)), fn(a) -> b) -> Nil
+  fn forall_morph_with(Config, metamon/generator.Generator(a), List(Morph(a, b)), fn(a) -> b) -> Nil
+  fn forall_round_trip(generator: metamon/generator.Generator(a), name: String, encode: fn(a) -> b, decode: fn(b) -> Result(a, c)) -> Nil
+  fn forall_round_trip_with(config: Config, generator: metamon/generator.Generator(a), name: String, encode: fn(a) -> b, decode: fn(b) -> Result(a, c)) -> Nil
+  fn forall_with(Config, metamon/generator.Generator(a), fn(a) -> Nil) -> Nil
+  fn idempotency_of(name: String, of: fn(a) -> a) -> Morph(a, a)
+  fn invariant_under(name: String, under: Transform(a)) -> Morph(a, b)
+  fn permutation_of() -> Relation(List(a))
+
+module metamon/generator
+  type Characters
+    Ascii
+    PrintableAscii
+    Alphabetic
+    Alphanumeric
+    Digits
+    Unicode
+  type Generator(a)
+  type Range
+  fn bind(Generator(a), with: fn(a) -> Generator(b)) -> Generator(b)
+  fn bit_array(bytes: Range) -> Generator(BitArray)
+  fn bit_array_unaligned(bits: Range) -> Generator(BitArray)
+  fn bool() -> Generator(Bool)
+  fn character(of: Characters) -> Generator(String)
+  fn dict_of(Generator(a), Generator(b), size: Range) -> Generator(gleam/dict.Dict(a, b))
+  fn element_of(List(a)) -> Generator(a)
+  fn filter(Generator(a), keeping: fn(a) -> Bool) -> Generator(a)
+  fn float(from: Float, to: Float) -> Generator(Float)
+  fn float_special() -> Generator(Float)
+  fn frequency(List(#(Int, Generator(a)))) -> Generator(a)
+  fn int(Range) -> Generator(Int)
+  fn linear_range(from: Int, to: Int) -> Range
+  fn list_of(Generator(a), length: Range) -> Generator(List(a))
+  fn map(Generator(a), with: fn(a) -> b) -> Generator(b)
+  fn map2(Generator(a), Generator(b), with: fn(a, b) -> c) -> Generator(c)
+  fn map3(Generator(a), Generator(b), Generator(c), with: fn(a, b, c) -> d) -> Generator(d)
+  fn map4(Generator(a), Generator(b), Generator(c), Generator(d), with: fn(a, b, c, d) -> e) -> Generator(e)
+  fn map5(Generator(a), Generator(b), Generator(c), Generator(d), Generator(e), with: fn(a, b, c, d, e) -> f) -> Generator(f)
+  fn map6(Generator(a), Generator(b), Generator(c), Generator(d), Generator(e), Generator(f), with: fn(a, b, c, d, e, f) -> g) -> Generator(g)
+  fn no_edges(Generator(a)) -> Generator(a)
+  fn one_of(List(Generator(a))) -> Generator(a)
+  fn option_of(Generator(a)) -> Generator(gleam/option.Option(a))
+  fn range(from: Int, to: Int) -> Range
+  fn recursive(Generator(a), fn(Generator(a)) -> Generator(a)) -> Generator(a)
+  fn result_of(Generator(a), Generator(b)) -> Generator(Result(a, b))
+  fn return(a) -> Generator(a)
+  fn sample(Generator(a), count: Int, seed: Int) -> List(a)
+  fn set_of(Generator(a), size: Range) -> Generator(gleam/set.Set(a))
+  fn sized(fn(Int) -> Generator(a)) -> Generator(a)
+  fn string(of: Characters, length: Range) -> Generator(String)
+  fn string_from(characters: Generator(String), length: Range) -> Generator(String)
+  fn tuple2(Generator(a), Generator(b)) -> Generator(#(a, b))
+  fn tuple3(Generator(a), Generator(b), Generator(c)) -> Generator(#(a, b, c))
+  fn tuple4(Generator(a), Generator(b), Generator(c), Generator(d)) -> Generator(#(a, b, c, d))
+  fn tuple5(Generator(a), Generator(b), Generator(c), Generator(d), Generator(e)) -> Generator(#(a, b, c, d, e))
+  fn tuple6(Generator(a), Generator(b), Generator(c), Generator(d), Generator(e), Generator(f)) -> Generator(#(a, b, c, d, e, f))
+  fn with_examples(Generator(a), List(a)) -> Generator(a)
+
+module metamon/mutation
+  fn main() -> Nil
