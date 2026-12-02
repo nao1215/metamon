@@ -15,6 +15,14 @@ format-check:
 typecheck:
   gleam check
 
+# Compare the public API with test/public_api.txt.
+public-api-check:
+  python3 scripts/public_api.py check
+
+# Rewrite test/public_api.txt after an intended API change.
+public-api-update:
+  python3 scripts/public_api.py update
+
 lint:
   gleam run -m glinter
 
@@ -31,6 +39,7 @@ check:
   gleam format --check .
   gleam run -m glinter
   gleam check
+  python3 scripts/public_api.py check
   gleam build --warnings-as-errors
   gleam test
 

@@ -6,6 +6,10 @@
 
 Each area has a test file with fixed inputs and expected outputs: generators and their edges (`generator_test.gleam`, `characters_test.gleam`, `edges_in_range_test.gleam`, `edge_propagation_test.gleam`, `string_edges_test.gleam`, `range_test.gleam`, `max_size_test.gleam`), shrinking (`forall_shrink_test.gleam`, `list_shrink_test.gleam`, `shrink_strategy_test.gleam`, `tree_test.gleam`), relations (`relation_test.gleam`), configuration (`config_test.gleam`), panicking properties (`panic_property_test.gleam`), coverage and annotations (`coverage_test.gleam`, `coverage_denominator_test.gleam`, `annotate_test.gleam`, `annotate_order_test.gleam`), the failure report (`runner_failure_test.gleam`, `report_diff_test.gleam`) and regression files (`regression_test.gleam`, `regression_runner_test.gleam`). `readme_test.gleam` runs every README example.
 
+## Public API
+
+`test/public_api.txt` lists every public type, constructor, constant and function signature, written by `scripts/public_api.py` from `gleam export package-interface`. CI and `just public-api-check` fail when the API no longer matches the file, so a removed function, a changed signature or a new constructor shows up in review. After an intended change, run `just public-api-update` and commit the file.
+
 ## Generated properties
 
 metamon tests itself with metamon. `metamon_self_property_test.gleam` runs properties over transforms, relations and generators; `generator_algebra_test.gleam` checks the functor, applicative and monad laws of `Generator`; `regression_robustness_test.gleam` feeds generated text to the regression-file parser.
