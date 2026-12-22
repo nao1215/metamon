@@ -449,15 +449,7 @@ fn run(
   )
   // Copies left behind by an interrupted run.
   use _ <- result.try(delete_if_present(work_root))
-  use projects <- result.try(
-    int.range(from: 0, to: workers, with: [], run: fn(acc, index) {
-      [work_root <> "/w" <> int.to_string(index), ..acc]
-    })
-    |> list.reverse
-    |> list.try_map(fn(project) {
-      copy_project(project) |> result.replace(project)
-    }),
-  )
+  use projects <- result.try(copy_projects(workers))
   use timeout <- result.try(measure_unmutated(projects, timeout_command))
   let mapping = case mutants {
     [] -> None
@@ -465,23 +457,14 @@ fn run(
   }
   let runner =
     Runner(timeout_command:, timeout:, mapping:, dots: progress_start())
-  let ran =
-    list.index_map(projects, fn(project, worker) { #(worker, project) })
-    |> parallel_map(fn(pair) {
-      let #(worker, project) = pair
-      share(mutants, of: workers, for: worker)
-      |> list.try_map(run_mutant(project, _, sources, runner))
-    })
-    |> result.all
+  let ran = run_mutants(projects, mutants, sources, runner)
   // The row of marks is closed before anything else is printed, an error
   // included.
   case runner.dots {
     True -> progress_end()
     False -> Nil
   }
-  use rows <- result.try(
-    result.map(ran, fn(rows) { list.flatten(rows) |> sort_rows }),
-  )
+  use rows <- result.try(ran)
   use _ <- result.try(delete_if_present(work_root))
   use _ <- result.map(
     write_results(Results(files:, excluded: exclude, shard:, rows:)),
@@ -492,6 +475,25 @@ fn run(
   }
   io.println(summary_line(rows))
   0
+}
+
+/// Runs a share of `mutants` in each of `projects` at the same time and
+/// returns the rows of them all, sorted.
+fn run_mutants(
+  projects: List(String),
+  mutants: List(Mutant),
+  sources: Dict(String, String),
+  runner: Runner,
+) -> Result(List(Row), MutationError) {
+  let workers = list.length(projects)
+  list.index_map(projects, fn(project, worker) { #(worker, project) })
+  |> parallel_map(fn(pair) {
+    let #(worker, project) = pair
+    share(mutants, of: workers, for: worker)
+    |> list.try_map(run_mutant(project, _, sources, runner))
+  })
+  |> result.all
+  |> result.map(fn(rows) { list.flatten(rows) |> sort_rows })
 }
 
 /// What every mutant of a run shares: the timeout command, the seconds the
@@ -753,6 +755,15 @@ fn find_timeout() -> Result(String, MutationError) {
   ["timeout", "gtimeout"]
   |> list.find(fn(name) { find_executable(name) |> result.is_ok })
   |> result.replace_error(TimeoutCommandMissing)
+}
+
+/// Makes one copy of the project for each worker and returns their paths.
+fn copy_projects(workers: Int) -> Result(List(String), MutationError) {
+  list.repeat(work_root <> "/w", workers)
+  |> list.index_map(fn(prefix, index) { prefix <> int.to_string(index) })
+  |> list.try_map(fn(project) {
+    copy_project(project) |> result.replace(project)
+  })
 }
 
 /// Copies the project into `destination`, with the compiled dependencies so
@@ -1487,17 +1498,6 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
   let sources = list.filter(sources, string.ends_with(_, ".gleam"))
   let measured = list.map(sources, module_name(_, in: "src/"))
   use contents <- result.try(read_sources(sources))
-  // glance is only used to find the lines to skip, so a module it cannot
-  // parse is still measured, with none of its lines skipped.
-  let skipped =
-    dict.to_list(contents)
-    |> list.map(fn(entry) {
-      #(
-        module_name(entry.0, in: "src/"),
-        external_lines(entry.1) |> result.unwrap([]),
-      )
-    })
-    |> dict.from_list
   let paths = code_paths(packages)
   let arguments =
     list.flatten([
@@ -1517,10 +1517,25 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
     [] -> Ok(#(0, ""))
     _ -> measure_e2e(e2e, erl:, package:, paths:, measured:, erlang_modules:)
   })
-  let #(lcov, summary) = coverage_report(counts <> e2e_counts, skipped)
+  let #(lcov, summary) =
+    coverage_report(counts <> e2e_counts, skipped_lines(contents))
   use _ <- result.try(write_file(lcov_path, lcov))
   io.println(summary)
   Ok(int.max(status, e2e_status))
+}
+
+/// The lines of `sources` to leave out of the report, by module. glance is
+/// only used to find them, so a module it cannot parse is still measured,
+/// with none of its lines skipped.
+fn skipped_lines(sources: Dict(String, String)) -> Dict(String, List(Int)) {
+  dict.to_list(sources)
+  |> list.map(fn(entry) {
+    #(
+      module_name(entry.0, in: "src/"),
+      external_lines(entry.1) |> result.unwrap([]),
+    )
+  })
+  |> dict.from_list
 }
 
 /// Compiles the package once with its lines counted, runs each command with
