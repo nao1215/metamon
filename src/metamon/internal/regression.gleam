@@ -23,9 +23,7 @@
 ////
 //// Multiple `[[failures]]` blocks accumulate one per failure across
 //// runs. `schema_version` may be omitted on legacy v0 files; the
-//// parser accepts v0, v1 and v2. A future schema bump (v3+) will be rejected
-//// here with a clear error so an outdated metamon downgrade does not
-//// silently mis-parse a forward-incompatible file.
+//// parser accepts v0, v1 and v2, and reads no entries from a later one.
 
 import gleam/int
 import gleam/list
@@ -38,17 +36,6 @@ const current_schema_version: Int = 2
 
 /// `max_size` of entries written before it was recorded (the default).
 const legacy_max_size: Int = 99
-
-/// Reasons a regression file fails to parse: unknown version, or a
-/// malformed `schema_version` line. Per-block syntax errors are still
-/// silently skipped (the parser is intentionally lenient on
-/// human-edited content), but a forward-incompatible file is a hard
-/// stop because mis-replaying a future format is worse than skipping
-/// replay entirely.
-type ParseError {
-  UnsupportedSchemaVersion(found: Int)
-  MalformedSchemaVersion(line: String)
-}
 
 /// One regression entry. The runner re-runs each entry at the start
 /// of the next session before falling back to fresh random inputs.
@@ -103,30 +90,18 @@ pub fn render(entry: Entry) -> String {
 }
 
 /// Parse the contents of a regression file into a list of entries.
-/// The parser is intentionally lenient on per-block content:
-/// malformed `[[failures]]` blocks are skipped without failing, since
-/// the regression file is also human-edited.
+/// Malformed `[[failures]]` blocks are skipped, since the file is also
+/// human-edited.
 ///
-/// A version mismatch is strict: an unknown
-/// `schema_version` (e.g. a file written by a newer metamon) returns
-/// an error and the runner should skip replay. The legacy v0 shape
-/// (no `schema_version` line) is accepted for backward compatibility.
-fn parse_with_version(contents: String) -> Result(List(Entry), ParseError) {
-  use _ <- result.try(check_schema_version(contents))
-  Ok(
-    string.split(contents, "[[failures]]")
-    |> list.filter_map(parse_block),
-  )
-}
-
-/// Lenient wrapper around `parse_with_version`: returns an empty
-/// list (skip replay) if the schema version is unsupported, instead
-/// of bubbling the error. Used by the runner so a stale checked-in
-/// regression file does not abort the test run.
+/// A file whose `schema_version` is malformed or unknown (written by a
+/// newer metamon) gives no entries: misreading a later format is worse than
+/// skipping the replay. A v0 file has no `schema_version` line.
 pub fn parse(contents: String) -> List(Entry) {
-  case parse_with_version(contents) {
-    Ok(entries) -> entries
-    Error(_) -> []
+  case is_readable_version(contents) {
+    True ->
+      string.split(contents, "[[failures]]")
+      |> list.filter_map(parse_block)
+    False -> []
   }
 }
 
@@ -137,111 +112,55 @@ pub fn version_header() -> String {
   "schema_version = " <> int.to_string(current_schema_version)
 }
 
-fn check_schema_version(contents: String) -> Result(Nil, ParseError) {
-  case extract_version_line(contents) {
-    None -> Ok(Nil)
-    Some(raw) ->
-      case parse_version_value(raw) {
-        Ok(n) ->
-          case n >= 1 && n <= current_schema_version {
-            True -> Ok(Nil)
-            False -> Error(UnsupportedSchemaVersion(found: n))
-          }
-        Error(_) -> Error(MalformedSchemaVersion(line: raw))
+fn is_readable_version(contents: String) -> Bool {
+  let first_line = case string.split_once(contents, "\n") {
+    Ok(#(first, _)) -> first
+    Error(Nil) -> contents
+  }
+  case parse_pair(first_line) {
+    Ok(#("schema_version", version)) ->
+      case int.parse(version) {
+        Ok(version) -> version >= 1 && version <= current_schema_version
+        Error(Nil) -> False
       }
+    Ok(_) | Error(Nil) -> True
   }
-}
-
-fn extract_version_line(contents: String) -> Option(String) {
-  case string.split_once(contents, "\n") {
-    Ok(#(first, _)) -> version_value_of(string.trim(first))
-    Error(_) -> version_value_of(string.trim(contents))
-  }
-}
-
-fn version_value_of(line: String) -> Option(String) {
-  case string.split_once(line, "=") {
-    Ok(#(key, value)) ->
-      case string.trim(key) == "schema_version" {
-        True -> Some(string.trim(value))
-        False -> None
-      }
-    Error(_) -> None
-  }
-}
-
-fn parse_version_value(raw: String) -> Result(Int, Nil) {
-  int.parse(raw)
 }
 
 fn parse_block(raw: String) -> Result(Entry, Nil) {
-  case string.trim(raw) {
-    "" -> Error(Nil)
-    trimmed -> parse_block_body(parse_lines(trimmed))
-  }
-}
-
-fn parse_block_body(pairs: List(#(String, String))) -> Result(Entry, Nil) {
-  case
-    list.key_find(pairs, "mr"),
-    list.key_find(pairs, "config_seed"),
-    list.key_find(pairs, "run_index"),
-    list.key_find(pairs, "size"),
-    list.key_find(pairs, "edge_index"),
-    list.key_find(pairs, "recorded")
-  {
-    Ok(mr), Ok(seed_str), Ok(run_str), Ok(size_str), Ok(edge_str), Ok(rec) ->
-      build_entry(pairs, mr, seed_str, run_str, size_str, edge_str, rec)
-    _, _, _, _, _, _ -> Error(Nil)
-  }
-}
-
-fn build_entry(
-  pairs: List(#(String, String)),
-  mr: String,
-  seed_str: String,
-  run_str: String,
-  size_str: String,
-  edge_str: String,
-  rec: String,
-) -> Result(Entry, Nil) {
-  case
-    int.parse(seed_str),
-    int.parse(run_str),
-    int.parse(size_str),
-    parse_edge(edge_str)
-  {
-    Ok(seed_value), Ok(run_value), Ok(size_value), Ok(edge) ->
-      Ok(Entry(
-        mr_name: strip_quotes(mr),
-        config_seed: seed_value,
-        run_index: run_value,
-        size: size_value,
-        max_size: lookup_max_size(pairs),
-        edge_index: edge,
-        note: lookup_note(pairs),
-        recorded: strip_quotes(rec),
-      ))
-    _, _, _, _ -> Error(Nil)
-  }
+  let pairs = parse_lines(raw)
+  let integer = fn(name) { list.key_find(pairs, name) |> result.try(int.parse) }
+  use mr_name <- result.try(list.key_find(pairs, "mr"))
+  use config_seed <- result.try(integer("config_seed"))
+  use run_index <- result.try(integer("run_index"))
+  use size <- result.try(integer("size"))
+  use edge_index <- result.try(
+    list.key_find(pairs, "edge_index") |> result.try(parse_edge),
+  )
+  use recorded <- result.map(list.key_find(pairs, "recorded"))
+  Entry(
+    mr_name: strip_quotes(mr_name),
+    config_seed:,
+    run_index:,
+    size:,
+    max_size: lookup_max_size(pairs),
+    edge_index:,
+    note: lookup_note(pairs),
+    recorded: strip_quotes(recorded),
+  )
 }
 
 fn lookup_max_size(pairs: List(#(String, String))) -> Int {
-  case list.key_find(pairs, "max_size") {
-    Ok(text) ->
-      case int.parse(text) {
-        Ok(n) if n > 0 -> n
-        _ -> legacy_max_size
-      }
-    Error(_) -> legacy_max_size
+  case list.key_find(pairs, "max_size") |> result.try(int.parse) {
+    Ok(n) if n > 0 -> n
+    _ -> legacy_max_size
   }
 }
 
 fn lookup_note(pairs: List(#(String, String))) -> Option(String) {
-  case list.key_find(pairs, "note") {
-    Ok(text) -> Some(strip_quotes(text))
-    Error(_) -> None
-  }
+  list.key_find(pairs, "note")
+  |> result.map(strip_quotes)
+  |> option.from_result
 }
 
 fn parse_lines(block: String) -> List(#(String, String)) {
@@ -259,11 +178,7 @@ fn parse_pair(line: String) -> Result(#(String, String), Nil) {
 fn parse_edge(value: String) -> Result(Option(Int), Nil) {
   case value {
     "none" -> Ok(None)
-    raw ->
-      case int.parse(raw) {
-        Ok(n) -> Ok(Some(n))
-        Error(_) -> Error(Nil)
-      }
+    _ -> int.parse(value) |> result.map(Some)
   }
 }
 
