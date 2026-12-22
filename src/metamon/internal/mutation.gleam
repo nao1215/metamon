@@ -720,7 +720,7 @@ pub fn select_shard(mutants: List(a), shard: Shard) -> List(a) {
 
 /// The items worker `worker` of `workers` runs: every `workers`-th item,
 /// starting at `worker`.
-pub fn share(items: List(a), of workers: Int, for worker: Int) -> List(a) {
+fn share(items: List(a), of workers: Int, for worker: Int) -> List(a) {
   items
   |> list.index_map(fn(item, index) { #(index, item) })
   |> list.filter(fn(entry) { entry.0 % workers == worker })
@@ -1032,7 +1032,7 @@ pub fn classify_failure(output: String) -> Status {
   }
 }
 
-pub fn sort_rows(rows: List(Row)) -> List(Row) {
+fn sort_rows(rows: List(Row)) -> List(Row) {
   list.sort(rows, fn(left, right) {
     string.compare(left.file, right.file)
     |> order_then(int.compare(left.line, right.line))
@@ -1176,7 +1176,7 @@ pub fn summarise(rows: List(Row)) -> Summary {
 /// (killed + timed out) / (killed + timed out + lived), to a tenth of a
 /// percent. A timed-out mutant counts as killed: the change made a test hang.
 /// Mutants that did not compile are left out.
-pub fn score(summary: Summary) -> String {
+fn score(summary: Summary) -> String {
   let detected = summary.killed + summary.timed_out
   percent(detected, of: detected + summary.lived)
 }
@@ -1399,7 +1399,7 @@ pub fn document_matches(text: String, rows: List(Row)) -> Bool {
 }
 
 /// The table of killed, lived and timed-out mutants per module.
-pub fn table(rows: List(Row)) -> String {
+fn table(rows: List(Row)) -> String {
   let modules =
     list.map(rows, fn(row) { row.file })
     |> list.unique

@@ -67,8 +67,6 @@ garbage
 }
 
 pub fn each_test_gets_four_times_its_time_and_two_seconds_at_least_test() {
-  assert test_map.test_limit(fast()) == 2000
-  assert test_map.test_limit(slow()) == 3600
   assert test_map.run_arguments([fast(), slow()])
     == ["m_test:fast_test:2000", "m_test:slow_test:3600"]
   assert test_map.run_timeout([fast(), slow()]) == 35

@@ -13,7 +13,7 @@ import metamon
 import metamon/generator
 import metamon/internal/mutant
 import metamon/internal/mutation.{
-  CompileError, Killed, Lived, Part, Results, Row, Summary, TimedOut, Whole,
+  CompileError, Killed, Lived, Part, Results, Row, TimedOut, Whole,
 }
 import metamon/internal/test_map
 import simplifile
@@ -324,42 +324,37 @@ pub fn results_without_excluded_files_still_load_test() {
     == Error(Nil)
 }
 
+/// The line of the table that sums up a run with these results.
+fn total_line(
+  killed killed: Int,
+  lived lived: Int,
+  timed_out timed_out: Int,
+  compile_error compile_error: Int,
+) -> String {
+  let rows =
+    list.flatten([
+      list.repeat(row(1, 0, Killed), killed),
+      list.repeat(row(1, 0, Lived), lived),
+      list.repeat(row(1, 0, TimedOut), timed_out),
+      list.repeat(row(1, 0, CompileError), compile_error),
+    ])
+  let assert Ok(line) =
+    string.split(rendered_table(rows), "\n")
+    |> list.find(string.starts_with(_, "| all |"))
+  line
+}
+
 pub fn the_score_counts_timeouts_as_killed_test() {
-  assert mutation.score(Summary(
-      killed: 0,
-      lived: 0,
-      timed_out: 0,
-      compile_error: 3,
-    ))
-    == "100.0%"
-  assert mutation.score(Summary(
-      killed: 2,
-      lived: 1,
-      timed_out: 0,
-      compile_error: 9,
-    ))
-    == "66.7%"
-  assert mutation.score(Summary(
-      killed: 1,
-      lived: 1,
-      timed_out: 1,
-      compile_error: 0,
-    ))
-    == "66.7%"
-  assert mutation.score(Summary(
-      killed: 0,
-      lived: 7,
-      timed_out: 0,
-      compile_error: 0,
-    ))
-    == "0.0%"
-  assert mutation.score(Summary(
-      killed: 807,
-      lived: 125,
-      timed_out: 3,
-      compile_error: 0,
-    ))
-    == "86.6%"
+  assert total_line(killed: 0, lived: 0, timed_out: 0, compile_error: 3)
+    == "| all | 0 | 0 | 0 | 100.0% |"
+  assert total_line(killed: 2, lived: 1, timed_out: 0, compile_error: 9)
+    == "| all | 2 | 1 | 0 | 66.7% |"
+  assert total_line(killed: 1, lived: 1, timed_out: 1, compile_error: 0)
+    == "| all | 1 | 1 | 1 | 66.7% |"
+  assert total_line(killed: 0, lived: 7, timed_out: 0, compile_error: 0)
+    == "| all | 0 | 7 | 0 | 0.0% |"
+  assert total_line(killed: 807, lived: 125, timed_out: 3, compile_error: 0)
+    == "| all | 807 | 125 | 3 | 86.6% |"
 }
 
 pub fn summarise_counts_every_status_test() {
@@ -424,9 +419,24 @@ pub fn a_run_matching_the_baseline_passes_the_gate_test() {
 }
 
 pub fn rows_sort_by_file_line_column_and_mutator_test() {
-  let rows = [row(3, 1, Lived), row(1, 5, Lived), row(1, 2, Killed)]
-  assert mutation.sort_rows(rows)
-    == [row(1, 2, Killed), row(1, 5, Lived), row(3, 1, Lived)]
+  let other_mutator = Row(..row(1, 2, Lived), mutator: "* -> /")
+  let other_file = Row(..row(9, 9, Lived), file: "src/B.gleam")
+  let rows = [
+    row(3, 1, Lived),
+    row(1, 5, Lived),
+    row(1, 2, Killed),
+    other_mutator,
+    other_file,
+  ]
+  let assert Ok(merged) = mutation.merge_results([part(1, 1, rows)])
+  assert merged.rows
+    == [
+      other_file,
+      other_mutator,
+      row(1, 2, Killed),
+      row(1, 5, Lived),
+      row(3, 1, Lived),
+    ]
 }
 
 pub fn the_table_lists_each_module_and_the_total_test() {
@@ -435,12 +445,24 @@ pub fn the_table_lists_each_module_and_the_total_test() {
     row(2, 0, Lived),
     Row(..row(1, 0, TimedOut), file: "src/b/c.gleam"),
   ]
-  assert mutation.table(rows)
+  assert rendered_table(rows)
     == "| Module | Killed | Lived | Timed out | Score |
 |---|---:|---:|---:|---:|
 | `a` | 1 | 1 | 0 | 50.0% |
 | `b/c` | 0 | 0 | 1 | 100.0% |
 | all | 1 | 1 | 1 | 66.7% |"
+}
+
+/// The table `rows` give, between the markers of a document.
+fn rendered_table(rows: List(mutation.Row)) -> String {
+  let assert Ok(rendered) =
+    mutation.render_document(
+      "<!-- mutation:start --><!-- mutation:end -->",
+      rows,
+    )
+  rendered
+  |> string.replace("<!-- mutation:start -->\n", "")
+  |> string.replace("\n<!-- mutation:end -->", "")
 }
 
 pub fn the_document_changes_only_between_the_markers_test() {
@@ -450,7 +472,7 @@ pub fn the_document_changes_only_between_the_markers_test() {
   let assert Ok(rendered) = mutation.render_document(text, rows)
   assert rendered
     == "# Testing\n\nBefore.\n<!-- mutation:start -->\n"
-    <> mutation.table(rows)
+    <> rendered_table(rows)
     <> "\n<!-- mutation:end -->\nAfter.\n"
   assert mutation.render_document(rendered, rows) == Ok(rendered)
   assert mutation.render_document("# Testing\n", rows) == Error(Nil)
@@ -545,33 +567,6 @@ pub fn every_module_is_chosen_unless_excluded_test() {
     == ["src/c.gleam"]
 }
 
-/// The workers share the mutants: each one runs once, in order.
-pub fn the_workers_share_every_mutant_once_test() {
-  let items =
-    generator.list_of(
-      generator.int(generator.range(0, 99)),
-      length: generator.range(0, 30),
-    )
-  metamon.forall(
-    generator.tuple2(items, generator.int(generator.range(1, 6))),
-    fn(pair) {
-      let #(items, workers) = pair
-      let shares =
-        workers_up_to(workers)
-        |> list.map(fn(worker) {
-          mutation.share(items, of: workers, for: worker)
-        })
-      assert list.flatten(shares) |> list.length == list.length(items)
-      assert list.map(shares, list.length)
-        == workers_up_to(workers)
-        |> list.map(fn(worker) {
-          { list.length(items) - worker + workers - 1 } / workers
-        })
-    },
-  )
-  assert mutation.share([0, 1, 2, 3, 4, 5, 6], of: 3, for: 1) == [1, 4]
-}
-
 pub fn a_mutant_gets_four_times_the_clean_run_test() {
   assert mutation.mutant_timeout(0) == 60
   assert mutation.mutant_timeout(15_000) == 60
@@ -625,6 +620,8 @@ pub fn a_baseline_needs_every_module_that_is_not_excluded_test() {
 
 // Shards --------------------------------------------------------------------
 
+/// Every `count`-th mutant goes to the same part, so each mutant runs once
+/// and the parts differ in size by at most one.
 pub fn the_shards_split_the_mutants_without_overlap_test() {
   metamon.forall(
     generator.tuple2(
@@ -637,17 +634,18 @@ pub fn the_shards_split_the_mutants_without_overlap_test() {
     fn(input) {
       let #(mutants, count) = input
       let parts =
-        int.range(from: 1, to: count + 1, with: [], run: fn(acc, index) {
+        int.range(from: count, to: 0, with: [], run: fn(acc, index) {
           [mutation.select_shard(mutants, Part(index:, count:)), ..acc]
         })
-      assert list.sort(list.flatten(parts), int.compare)
-        == list.sort(mutants, int.compare)
-      let sizes = list.map(parts, list.length)
-      let assert Ok(largest) = list.max(sizes, int.compare)
-      let assert Ok(smallest) = list.max(sizes, fn(a, b) { int.compare(b, a) })
-      assert largest - smallest <= 1
+      assert list.interleave(parts) == mutants
+      assert list.map(parts, list.length)
+        == list.index_map(parts, fn(_, index) {
+          { list.length(mutants) - index + count - 1 } / count
+        })
     },
   )
+  assert mutation.select_shard([0, 1, 2, 3, 4, 5, 6], Part(index: 2, count: 3))
+    == [1, 4]
   assert mutation.select_shard([1, 2, 3], Whole) == [1, 2, 3]
 }
 
@@ -703,11 +701,6 @@ pub fn the_document_check_compares_the_table_test() {
   assert mutation.document_matches(current, rows)
   assert !mutation.document_matches(current, [row(1, 0, Lived)])
   assert mutation.document_matches("# Testing\n", rows)
-}
-
-fn workers_up_to(count: Int) -> List(Int) {
-  int.range(from: 0, to: count, with: [], run: fn(acc, index) { [index, ..acc] })
-  |> list.reverse
 }
 
 // Line coverage -------------------------------------------------------------
