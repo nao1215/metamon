@@ -284,29 +284,23 @@ fn list_join_block(lines: List(String)) -> List(String) {
 }
 
 fn extras_lines(report: FailureReport) -> List(String) {
-  let annotations_block = case report.annotations {
-    [] -> []
-    items -> [
-      "  annotations:\n"
-      <> string.join(list.map(items, fn(a) { "    - " <> a }), "\n"),
-    ]
-  }
-  let footnotes_block = case report.footnotes {
-    [] -> []
-    items -> [
-      "  footnotes:\n"
-      <> string.join(list.map(items, fn(f) { "    - " <> f }), "\n"),
-    ]
-  }
-  let coverage_block = case report.coverage_snapshot {
+  let bullets = list.map(_, fn(item) { "    - " <> item })
+  let coverage = case report.coverage_snapshot {
     None -> []
-    Some(snap) ->
-      case coverage_lines(snap) {
-        [] -> []
-        lines -> ["  coverage:\n" <> string.join(lines, "\n")]
-      }
+    Some(snap) -> coverage_lines(snap)
   }
-  list.flatten([annotations_block, footnotes_block, coverage_block])
+  list.flatten([
+    titled_block("annotations", bullets(report.annotations)),
+    titled_block("footnotes", bullets(report.footnotes)),
+    titled_block("coverage", coverage),
+  ])
+}
+
+fn titled_block(title: String, lines: List(String)) -> List(String) {
+  case lines {
+    [] -> []
+    _ -> ["  " <> title <> ":\n" <> string.join(lines, "\n")]
+  }
 }
 
 fn coverage_lines(snap: coverage.Snapshot) -> List(String) {
