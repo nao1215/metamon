@@ -172,16 +172,14 @@ pub fn with_examples(
   generator: Generator(a),
   examples: List(a),
 ) -> Generator(a) {
-  Generator(
-    run: generator.run,
-    edges: list.append(generator.edges, list.map(examples, tree.singleton)),
-  )
+  let edges = list.append(generator.edges, list.map(examples, tree.singleton))
+  Generator(..generator, edges:)
 }
 
 /// Remove the edge values of `generator`, so the runner starts with
 /// random inputs.
 pub fn no_edges(generator: Generator(a)) -> Generator(a) {
-  Generator(run: generator.run, edges: [])
+  Generator(..generator, edges: [])
 }
 
 // ---------- core combinators ----------
@@ -237,21 +235,18 @@ pub fn map2(
   g2: Generator(b),
   with function: fn(a, b) -> c,
 ) -> Generator(c) {
+  let combine = fn(left, right) {
+    tree.map(tree.zip(left, right), fn(pair) { function(pair.0, pair.1) })
+  }
   Generator(
     run: fn(seed: Seed, size: Int, max_size: Int) {
       let #(s1, s2) = seed_module.split(seed)
-      let zipped =
-        tree.zip(g1.run(s1, size, max_size), g2.run(s2, size, max_size))
-      tree.map(zipped, fn(pair) { function(pair.0, pair.1) })
+      combine(g1.run(s1, size, max_size), g2.run(s2, size, max_size))
     },
-    edges: cartesian_capped(
-      g1.edges,
-      g2.edges,
-      fn(left, right) {
-        tree.map(tree.zip(left, right), fn(pair) { function(pair.0, pair.1) })
-      },
-      default_max_edges,
-    ),
+    edges: list.flat_map(g1.edges, fn(left) {
+      list.map(g2.edges, combine(left, _))
+    })
+      |> list.take(default_max_edges),
   )
 }
 
@@ -262,9 +257,7 @@ pub fn map3(
   g3: Generator(c),
   with function: fn(a, b, c) -> d,
 ) -> Generator(d) {
-  map2(map2(g1, g2, with: fn(a, b) { #(a, b) }), g3, with: fn(pair, c) {
-    function(pair.0, pair.1, c)
-  })
+  map2(tuple2(g1, g2), g3, with: fn(pair, c) { function(pair.0, pair.1, c) })
 }
 
 /// Combine four independent generators like `map2`.
@@ -275,11 +268,9 @@ pub fn map4(
   g4: Generator(d),
   with function: fn(a, b, c, d) -> e,
 ) -> Generator(e) {
-  map2(
-    map3(g1, g2, g3, with: fn(a, b, c) { #(a, b, c) }),
-    g4,
-    with: fn(triple, d) { function(triple.0, triple.1, triple.2, d) },
-  )
+  map2(tuple3(g1, g2, g3), g4, with: fn(triple, d) {
+    function(triple.0, triple.1, triple.2, d)
+  })
 }
 
 /// Combine five independent generators like `map2`.
@@ -291,11 +282,9 @@ pub fn map5(
   g5: Generator(e),
   with function: fn(a, b, c, d, e) -> f,
 ) -> Generator(f) {
-  map2(
-    map4(g1, g2, g3, g4, with: fn(a, b, c, d) { #(a, b, c, d) }),
-    g5,
-    with: fn(quad, e) { function(quad.0, quad.1, quad.2, quad.3, e) },
-  )
+  map2(tuple4(g1, g2, g3, g4), g5, with: fn(quad, e) {
+    function(quad.0, quad.1, quad.2, quad.3, e)
+  })
 }
 
 /// Combine six independent generators like `map2`. For more values,
@@ -309,13 +298,9 @@ pub fn map6(
   g6: Generator(f),
   with function: fn(a, b, c, d, e, f) -> g,
 ) -> Generator(g) {
-  map2(
-    map5(g1, g2, g3, g4, g5, with: fn(a, b, c, d, e) { #(a, b, c, d, e) }),
-    g6,
-    with: fn(quint, x) {
-      function(quint.0, quint.1, quint.2, quint.3, quint.4, x)
-    },
-  )
+  map2(tuple5(g1, g2, g3, g4, g5), g6, with: fn(quint, x) {
+    function(quint.0, quint.1, quint.2, quint.3, quint.4, x)
+  })
 }
 
 /// Pair the values of two independent generators, shrinking like `map2`.
@@ -472,12 +457,9 @@ pub fn sized(builder: fn(Int) -> Generator(a)) -> Generator(a) {
 
 /// `generator` at a fixed size.
 fn with_size(generator: Generator(a), size: Int) -> Generator(a) {
-  Generator(
-    run: fn(seed: Seed, _size: Int, max_size: Int) {
-      generator.run(seed, size, max_size)
-    },
-    edges: generator.edges,
-  )
+  Generator(..generator, run: fn(seed: Seed, _size: Int, max_size: Int) {
+    generator.run(seed, size, max_size)
+  })
 }
 
 /// Keep only the values of `generator` that satisfy `predicate`, retrying
@@ -1058,15 +1040,5 @@ fn result_edges(
 // ---------- internal helpers ----------
 
 fn override_edges(generator: Generator(a), new: List(Tree(a))) -> Generator(a) {
-  Generator(run: generator.run, edges: new)
-}
-
-fn cartesian_capped(
-  left: List(a),
-  right: List(b),
-  combine: fn(a, b) -> c,
-  cap: Int,
-) -> List(c) {
-  list.flat_map(left, fn(l) { list.map(right, fn(r) { combine(l, r) }) })
-  |> list.take(cap)
+  Generator(..generator, edges: new)
 }

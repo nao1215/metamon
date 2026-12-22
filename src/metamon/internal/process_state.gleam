@@ -1,27 +1,24 @@
-//// Thin wrapper around the FFI-backed per-process state used by
-//// `metamon/annotate` and `metamon/coverage`.
-////
-//// On the BEAM the underlying storage is the process dictionary so
-//// each gleeunit test process is automatically isolated; on the
-//// JavaScript target the storage is a single module-level Map and the
-//// runner is responsible for clearing it between runs.
-////
-//// The FFI surface is intentionally minimal: get / put / erase.
-//// All type-safe usage lives in the modules above this one.
+//// Per-process state behind `metamon.annotate`, `metamon.classify` and
+//// `metamon.cover`: the process dictionary on Erlang, so each gleeunit test
+//// process has its own, and one module-level Map on JavaScript, which the
+//// runner clears between runs.
 
-import gleam/dynamic.{type Dynamic}
+import gleam/result
 
 /// Store `value` under `key` in per-process state.
 @external(erlang, "metamon_ffi", "state_put")
 @external(javascript, "../../metamon_ffi.mjs", "state_put")
 pub fn put(key: String, value: a) -> Nil
 
-/// Read the value stored under `key`, or `Error(Nil)` if absent.
-/// Callers must coerce the `Dynamic` themselves; metamon's runner
-/// trusts the keys it owns.
+/// Read the value stored under `key`, or `default` when there is none.
+/// Nothing checks the type: every key must always hold the same type.
+pub fn read(key: String, or default: a) -> a {
+  get(key) |> result.unwrap(default)
+}
+
 @external(erlang, "metamon_ffi", "state_get")
 @external(javascript, "../../metamon_ffi.mjs", "state_get")
-pub fn get(key: String) -> Result(Dynamic, Nil)
+fn get(key: String) -> Result(a, Nil)
 
 /// Remove the entry for `key`. Idempotent.
 @external(erlang, "metamon_ffi", "state_erase")

@@ -7,7 +7,6 @@
 //// fails the property even when every run passed.
 
 import gleam/dict.{type Dict}
-import gleam/dynamic.{type Dynamic}
 import gleam/float
 import gleam/int
 import gleam/list
@@ -59,10 +58,7 @@ fn hit(label: String) -> Nil {
 }
 
 fn read_run_hits() -> List(String) {
-  case process_state.get(run_hits_key) {
-    Error(_) -> []
-    Ok(raw) -> coerce_string_list(raw)
-  }
+  process_state.read(run_hits_key, or: [])
 }
 
 /// Like `classify`, and require `label` to be hit by at least
@@ -92,7 +88,6 @@ pub fn reset() -> Nil {
   process_state.erase(total_key)
   process_state.erase(requirements_key)
   process_state.erase(run_hits_key)
-  Nil
 }
 
 /// Read the current coverage state.
@@ -137,10 +132,7 @@ pub fn first_shortfall(snap: Snapshot) -> Option(Requirement) {
 }
 
 fn read_total() -> Int {
-  case process_state.get(total_key) {
-    Error(_) -> 0
-    Ok(raw) -> coerce_int(raw)
-  }
+  process_state.read(total_key, or: 0)
 }
 
 fn bump_count(label: String) -> Nil {
@@ -155,10 +147,7 @@ fn bump_count(label: String) -> Nil {
 }
 
 fn read_counts() -> Dict(String, Int) {
-  case process_state.get(counts_key) {
-    Error(_) -> dict.new()
-    Ok(raw) -> coerce_string_int_dict(raw)
-  }
+  process_state.read(counts_key, or: dict.new())
 }
 
 fn ensure_requirement(label: String, target_pct: Float) -> Nil {
@@ -174,10 +163,7 @@ fn ensure_requirement(label: String, target_pct: Float) -> Nil {
 }
 
 fn read_requirements() -> List(Requirement) {
-  case process_state.get(requirements_key) {
-    Error(_) -> []
-    Ok(raw) -> coerce_requirements(raw)
-  }
+  process_state.read(requirements_key, or: [])
 }
 
 fn enriched_requirements(counts: Dict(String, Int)) -> List(Requirement) {
@@ -190,19 +176,3 @@ fn enriched_requirements(counts: Dict(String, Int)) -> List(Requirement) {
     Requirement(..req, hits: hits)
   })
 }
-
-@external(erlang, "metamon_ffi", "identity")
-@external(javascript, "../../metamon_ffi.mjs", "identity")
-fn coerce_int(raw: Dynamic) -> Int
-
-@external(erlang, "metamon_ffi", "identity")
-@external(javascript, "../../metamon_ffi.mjs", "identity")
-fn coerce_string_list(raw: Dynamic) -> List(String)
-
-@external(erlang, "metamon_ffi", "identity")
-@external(javascript, "../../metamon_ffi.mjs", "identity")
-fn coerce_string_int_dict(raw: Dynamic) -> Dict(String, Int)
-
-@external(erlang, "metamon_ffi", "identity")
-@external(javascript, "../../metamon_ffi.mjs", "identity")
-fn coerce_requirements(raw: Dynamic) -> List(Requirement)

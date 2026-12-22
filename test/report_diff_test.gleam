@@ -6,7 +6,7 @@ import gleam/list
 import gleam/string
 import metamon
 import metamon/generator
-import metamon/internal/diff.{Differ, IndexedDiff, ListDiff, Same, TupleDiff}
+import metamon/internal/diff
 import test_helpers
 
 fn failure_text(thunk: fn() -> Nil) -> String {
@@ -58,16 +58,10 @@ pub fn report_diff_escapes_strings_once_test() {
 }
 
 pub fn string_elements_with_separators_stay_whole_test() {
-  assert inspected(["a,b", "]"], ["a,c", "]"])
-    == ListDiff([
-      IndexedDiff(0, Differ("\"a,b\"", "\"a,c\"")),
-      IndexedDiff(1, Same("\"]\"")),
-    ])
-  assert inspected(#("(", "\"x,"), #("(", "\"y,"))
-    == TupleDiff([
-      IndexedDiff(0, Same("\"(\"")),
-      IndexedDiff(1, Differ("\"\\\"x,\"", "\"\\\"y,\"")),
-    ])
+  assert rendered(["a,b", "]"], ["a,c", "]"])
+    == "[#0]\n  - \"a,b\"\n  + \"a,c\"\n[#1]\n  = \"]\""
+  assert rendered(#("(", "\"x,"), #("(", "\"y,"))
+    == "#.0\n  = \"(\"\n#.1\n  - \"\\\"x,\"\n  + \"\\\"y,\""
 }
 
 pub fn list_diff_has_one_item_per_element_test() {
@@ -84,25 +78,26 @@ pub fn list_diff_has_one_item_per_element_test() {
     ),
     fn(pair) {
       let #(left, right) = pair
-      assert case left == right, inspected(left, right) {
-        True, Same(_) -> True
-        False, ListDiff(items) ->
-          list.length(items) == int.max(list.length(left), list.length(right))
-        _, _ -> False
+      let labels =
+        string.split(rendered(left, right), "\n")
+        |> list.filter(string.starts_with(_, "[#"))
+      let expected = case left == right {
+        True -> 0
+        False -> int.max(list.length(left), list.length(right))
       }
+      assert labels
+        == list.repeat(Nil, expected)
+        |> list.index_map(fn(_, index) { "[#" <> int.to_string(index) <> "]" })
     },
   )
 }
 
 pub fn bit_array_elements_stay_whole_test() {
   // Bytes that are not UTF-8, so both targets render `<<...>>`.
-  assert inspected([<<255, 2>>, <<200>>], [<<255, 2>>, <<201>>])
-    == ListDiff([
-      IndexedDiff(0, Same("<<255, 2>>")),
-      IndexedDiff(1, Differ("<<200>>", "<<201>>")),
-    ])
+  assert rendered([<<255, 2>>, <<200>>], [<<255, 2>>, <<201>>])
+    == "[#0]\n  = <<255, 2>>\n[#1]\n  - <<200>>\n  + <<201>>"
 }
 
-fn inspected(left: a, right: a) -> diff.Diff {
-  diff.diff_inspected(string.inspect(left), string.inspect(right))
+fn rendered(left: a, right: a) -> String {
+  diff.render(string.inspect(left), string.inspect(right))
 }

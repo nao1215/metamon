@@ -1,7 +1,6 @@
 //// Per-run annotations behind `metamon.annotate`. They are shown only
 //// when the property fails; the runner clears them before every run.
 
-import gleam/dynamic.{type Dynamic}
 import gleam/list
 import gleam/string
 import metamon/internal/process_state
@@ -29,12 +28,5 @@ pub fn current_annotations() -> List(String) {
 }
 
 fn read() -> List(String) {
-  case process_state.get(annotations_key) {
-    Error(_) -> []
-    Ok(raw) -> coerce_string_list(raw)
-  }
+  process_state.read(annotations_key, or: [])
 }
-
-@external(erlang, "metamon_ffi", "identity")
-@external(javascript, "../../metamon_ffi.mjs", "identity")
-fn coerce_string_list(raw: Dynamic) -> List(String)

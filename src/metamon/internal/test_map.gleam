@@ -98,7 +98,7 @@ pub fn covering(map: TestMap, module: String, line: Int) -> List(TestCase) {
 
 /// Milliseconds a test may run under a mutant: four times as long as it
 /// took alone, and at least two seconds.
-pub fn test_limit(test_case: TestCase) -> Int {
+fn test_limit(test_case: TestCase) -> Int {
   int.max(2000, test_case.microseconds * 4 / 1000)
 }
 

@@ -40,7 +40,7 @@ pub fn no_shrinks() -> Shrinks(a) {
 /// are statically known (e.g. integer halving).
 fn shrinks_from_list(items: List(a)) -> Shrinks(a) {
   case items {
-    [] -> Shrinks(step: fn() { Done })
+    [] -> no_shrinks()
     [first, ..rest] ->
       Shrinks(step: fn() { More(head: first, tail: shrinks_from_list(rest)) })
   }

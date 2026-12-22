@@ -343,8 +343,18 @@ pub fn select_modules(
   |> list.sort(string.compare)
 }
 
-fn source_files() -> Result(List(String), MutationError) {
-  simplifile.get_files("src") |> result.map_error(FailedToReadFile("src", _))
+fn files_in(directory: String) -> Result(List(String), MutationError) {
+  simplifile.get_files(directory)
+  |> result.map_error(FailedToReadFile(directory, _))
+}
+
+fn read_file(path: String) -> Result(String, MutationError) {
+  simplifile.read(path) |> result.map_error(FailedToReadFile(path, _))
+}
+
+fn read_directory(path: String) -> Result(List(String), MutationError) {
+  simplifile.read_directory(path)
+  |> result.map_error(FailedToReadFile(path, _))
 }
 
 fn chosen_files(
@@ -352,7 +362,7 @@ fn chosen_files(
   files: List(String),
 ) -> Result(List(String), MutationError) {
   case files {
-    [] -> source_files()
+    [] -> files_in("src")
     _ -> Ok([])
   }
   |> result.map(select_modules(all: _, exclude:, files:))
@@ -362,9 +372,7 @@ fn read_sources(
   files: List(String),
 ) -> Result(Dict(String, String), MutationError) {
   list.try_map(files, fn(file) {
-    simplifile.read(file)
-    |> result.map(fn(source) { #(file, source) })
-    |> result.map_error(FailedToReadFile(file, _))
+    read_file(file) |> result.map(fn(source) { #(file, source) })
   })
   |> result.map(dict.from_list)
 }
@@ -441,15 +449,7 @@ fn run(
   )
   // Copies left behind by an interrupted run.
   use _ <- result.try(delete_if_present(work_root))
-  use projects <- result.try(
-    int.range(from: 0, to: workers, with: [], run: fn(acc, index) {
-      [work_root <> "/w" <> int.to_string(index), ..acc]
-    })
-    |> list.reverse
-    |> list.try_map(fn(project) {
-      copy_project(project) |> result.replace(project)
-    }),
-  )
+  use projects <- result.try(copy_projects(workers))
   use timeout <- result.try(measure_unmutated(projects, timeout_command))
   let mapping = case mutants {
     [] -> None
@@ -457,23 +457,14 @@ fn run(
   }
   let runner =
     Runner(timeout_command:, timeout:, mapping:, dots: progress_start())
-  let ran =
-    list.index_map(projects, fn(project, worker) { #(worker, project) })
-    |> parallel_map(fn(pair) {
-      let #(worker, project) = pair
-      share(mutants, of: workers, for: worker)
-      |> list.try_map(run_mutant(project, _, sources, runner))
-    })
-    |> result.all
+  let ran = run_mutants(projects, mutants, sources, runner)
   // The row of marks is closed before anything else is printed, an error
   // included.
   case runner.dots {
     True -> progress_end()
     False -> Nil
   }
-  use rows <- result.try(
-    result.map(ran, fn(rows) { list.flatten(rows) |> sort_rows }),
-  )
+  use rows <- result.try(ran)
   use _ <- result.try(delete_if_present(work_root))
   use _ <- result.map(
     write_results(Results(files:, excluded: exclude, shard:, rows:)),
@@ -484,6 +475,25 @@ fn run(
   }
   io.println(summary_line(rows))
   0
+}
+
+/// Runs a share of `mutants` in each of `projects` at the same time and
+/// returns the rows of them all, sorted.
+fn run_mutants(
+  projects: List(String),
+  mutants: List(Mutant),
+  sources: Dict(String, String),
+  runner: Runner,
+) -> Result(List(Row), MutationError) {
+  let workers = list.length(projects)
+  list.index_map(projects, fn(project, worker) { #(worker, project) })
+  |> parallel_map(fn(pair) {
+    let #(worker, project) = pair
+    share(mutants, of: workers, for: worker)
+    |> list.try_map(run_mutant(project, _, sources, runner))
+  })
+  |> result.all
+  |> result.map(fn(rows) { list.flatten(rows) |> sort_rows })
 }
 
 /// What every mutant of a run shares: the timeout command, the seconds the
@@ -630,16 +640,24 @@ fn prepare_map(
     simplifile.read_directory(project <> "/" <> erlang_build)
     |> result.replace_error(NotReadable(erlang_build)),
   )
-  let paths =
-    list.sort(packages, string.compare)
-    |> list.map(fn(name) { erlang_build <> "/" <> name <> "/ebin" })
   let measured =
     list.filter(sources, string.ends_with(_, ".gleam"))
     |> list.map(module_name(_, in: "src/"))
   Ok(#(
-    Mapping(erl:, package:, paths:, map: test_map.parse("")),
+    Mapping(
+      erl:,
+      package:,
+      paths: code_paths(packages),
+      map: test_map.parse(""),
+    ),
     list.append(measured, ["--", ..list.filter_map(tests, test_module)]),
   ))
+}
+
+/// The directories of the BEAM files of `packages`, relative to a project.
+fn code_paths(packages: List(String)) -> List(String) {
+  list.sort(packages, string.compare)
+  |> list.map(fn(package) { erlang_build <> "/" <> package <> "/ebin" })
 }
 
 /// Builds `project` and maps share `share` of `shares` of the tests in it.
@@ -661,18 +679,12 @@ fn map_share(
   )
   let arguments =
     list.flatten([
-      [
-        "--kill-after=10",
-        int.to_string(map_timeout(timeout)),
-        mapping.erl,
-        "-noshell",
-      ],
-      ["-pa", ..mapping.paths],
+      [mapping.erl, "-noshell", "-pa", ..mapping.paths],
       ["-eval", "metamon_tests:map().", "-extra", map_path, mapping.package],
       [int.to_string(share), int.to_string(shares), ..rest],
     ])
   use #(status, output) <- result.try(
-    run_command(timeout_command, arguments, in: project, with: [])
+    run_limited(timeout_command, map_timeout(timeout), arguments, project, [])
     |> result.replace_error(MappingFailed(
       output: timeout_command <> " not found",
     )),
@@ -720,7 +732,7 @@ pub fn select_shard(mutants: List(a), shard: Shard) -> List(a) {
 
 /// The items worker `worker` of `workers` runs: every `workers`-th item,
 /// starting at `worker`.
-pub fn share(items: List(a), of workers: Int, for worker: Int) -> List(a) {
+fn share(items: List(a), of workers: Int, for worker: Int) -> List(a) {
   items
   |> list.index_map(fn(item, index) { #(index, item) })
   |> list.filter(fn(entry) { entry.0 % workers == worker })
@@ -745,6 +757,15 @@ fn find_timeout() -> Result(String, MutationError) {
   |> result.replace_error(TimeoutCommandMissing)
 }
 
+/// Makes one copy of the project for each worker and returns their paths.
+fn copy_projects(workers: Int) -> Result(List(String), MutationError) {
+  list.repeat(work_root <> "/w", workers)
+  |> list.index_map(fn(prefix, index) { prefix <> int.to_string(index) })
+  |> list.try_map(fn(project) {
+    copy_project(project) |> result.replace(project)
+  })
+}
+
 /// Copies the project into `destination`, with the compiled dependencies so
 /// that each copy only recompiles the mutated module.
 fn copy_project(destination: String) -> Result(Nil, MutationError) {
@@ -752,10 +773,7 @@ fn copy_project(destination: String) -> Result(Nil, MutationError) {
     simplifile.create_directory_all(destination <> "/build")
     |> result.map_error(FailedToCopyProject(destination, _)),
   )
-  use entries <- result.try(
-    simplifile.read_directory(".")
-    |> result.map_error(FailedToReadFile(".", _)),
-  )
+  use entries <- result.try(read_directory("."))
   copied_entries(entries)
   |> list.map(fn(entry) { #(entry, destination <> "/" <> entry) })
   |> list.append([
@@ -894,12 +912,11 @@ fn run_tests(
   let seconds = int.min(test_map.run_timeout(tests), runner.timeout)
   let arguments =
     list.flatten([
-      ["--kill-after=10", int.to_string(seconds), mapping.erl, "-noshell"],
-      ["-pa", ..mapping.paths],
+      [mapping.erl, "-noshell", "-pa", ..mapping.paths],
       ["-eval", "metamon_tests:run().", "-extra", mapping.package],
       test_map.run_arguments(tests),
     ])
-  run_command(runner.timeout_command, arguments, in: project, with: [
+  run_limited(runner.timeout_command, seconds, arguments, project, [
     #("ERL_ZFLAGS", test_flags()),
   ])
 }
@@ -1002,15 +1019,24 @@ fn gleam_in(
   timeout: Int,
   environment: List(#(String, String)),
 ) -> Result(#(Int, String), Nil) {
-  let arguments = [
-    "--kill-after=10",
-    int.to_string(timeout),
-    "gleam",
-    command,
-    "--target",
-    "erlang",
-  ]
-  run_command(timeout_command, arguments, in: project, with: environment)
+  let arguments = ["gleam", command, "--target", "erlang"]
+  run_limited(timeout_command, timeout, arguments, project, environment)
+}
+
+/// Runs a program and its arguments in `project`, stopped after `seconds`.
+fn run_limited(
+  timeout_command: String,
+  seconds: Int,
+  arguments: List(String),
+  project: String,
+  environment: List(#(String, String)),
+) -> Result(#(Int, String), Nil) {
+  run_command(
+    timeout_command,
+    ["--kill-after=10", int.to_string(seconds), ..arguments],
+    in: project,
+    with: environment,
+  )
 }
 
 /// `ERL_ZFLAGS` for a test run: the variable of this process, if set, with
@@ -1032,20 +1058,13 @@ pub fn classify_failure(output: String) -> Status {
   }
 }
 
-pub fn sort_rows(rows: List(Row)) -> List(Row) {
+fn sort_rows(rows: List(Row)) -> List(Row) {
   list.sort(rows, fn(left, right) {
     string.compare(left.file, right.file)
-    |> order_then(int.compare(left.line, right.line))
-    |> order_then(int.compare(left.column, right.column))
-    |> order_then(string.compare(left.mutator, right.mutator))
+    |> order.break_tie(with: int.compare(left.line, right.line))
+    |> order.break_tie(with: int.compare(left.column, right.column))
+    |> order.break_tie(with: string.compare(left.mutator, right.mutator))
   })
-}
-
-fn order_then(first: order.Order, second: order.Order) -> order.Order {
-  case first {
-    order.Eq -> second
-    _ -> first
-  }
 }
 
 // Results --------------------------------------------------------------------
@@ -1138,9 +1157,7 @@ fn shard_decoder() -> decode.Decoder(Shard) {
 }
 
 fn read_results(path: String) -> Result(Results, MutationError) {
-  use text <- result.try(
-    simplifile.read(path) |> result.map_error(FailedToReadFile(path, _)),
-  )
+  use text <- result.try(read_file(path))
   results_from_json(text) |> result.replace_error(NotAResultsFile(path))
 }
 
@@ -1176,7 +1193,7 @@ pub fn summarise(rows: List(Row)) -> Summary {
 /// (killed + timed out) / (killed + timed out + lived), to a tenth of a
 /// percent. A timed-out mutant counts as killed: the change made a test hang.
 /// Mutants that did not compile are left out.
-pub fn score(summary: Summary) -> String {
+fn score(summary: Summary) -> String {
   let detected = summary.killed + summary.timed_out
   percent(detected, of: detected + summary.lived)
 }
@@ -1344,7 +1361,7 @@ fn covers_every_part(shards: List(#(Int, Int))) -> Result(Nil, MergeError) {
 
 fn record_baseline() -> Result(Int, MutationError) {
   use results <- result.try(read_results(results_path))
-  use all <- result.try(source_files())
+  use all <- result.try(files_in("src"))
   case is_full_run(results, all) {
     False -> Error(BaselineNeedsFullRun)
     True -> {
@@ -1370,8 +1387,7 @@ fn update_document(rows: List(Row)) -> Result(Nil, MutationError) {
 
 fn doc_check() -> Result(Int, MutationError) {
   use baseline <- result.map(read_results(baseline_path))
-  let current = simplifile.read(document_path)
-  case current {
+  case simplifile.read(document_path) {
     Error(_) -> 0
     Ok(text) ->
       case document_matches(text, baseline.rows) {
@@ -1399,7 +1415,7 @@ pub fn document_matches(text: String, rows: List(Row)) -> Bool {
 }
 
 /// The table of killed, lived and timed-out mutants per module.
-pub fn table(rows: List(Row)) -> String {
+fn table(rows: List(Row)) -> String {
   let modules =
     list.map(rows, fn(row) { row.file })
     |> list.unique
@@ -1459,10 +1475,7 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
     _ -> "nothing"
   }
   use _ <- result.try(check_gleam_version(version))
-  use manifest <- result.try(
-    simplifile.read("gleam.toml")
-    |> result.map_error(FailedToReadFile("gleam.toml", _)),
-  )
+  use manifest <- result.try(read_file("gleam.toml"))
   use package <- result.try(
     package_name(manifest) |> result.replace_error(NoPackageName),
   )
@@ -1475,15 +1488,9 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
       _ -> Error(CoverageBuildFailed)
     },
   )
-  use sources <- result.try(source_files())
-  use tests <- result.try(
-    simplifile.get_files("test")
-    |> result.map_error(FailedToReadFile("test", _)),
-  )
-  use packages <- result.try(
-    simplifile.read_directory(erlang_build)
-    |> result.map_error(FailedToReadFile(erlang_build, _)),
-  )
+  use sources <- result.try(files_in("src"))
+  use tests <- result.try(files_in("test"))
+  use packages <- result.try(read_directory(erlang_build))
   use _ <- result.try(write_file(counts_path, ""))
   let erlang_modules =
     list.filter(sources, string.ends_with(_, ".erl"))
@@ -1491,21 +1498,7 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
   let sources = list.filter(sources, string.ends_with(_, ".gleam"))
   let measured = list.map(sources, module_name(_, in: "src/"))
   use contents <- result.try(read_sources(sources))
-  // glance is only used to find the lines to skip, so a module it cannot
-  // parse is still measured, with none of its lines skipped.
-  let skipped =
-    dict.to_list(contents)
-    |> list.map(fn(entry) {
-      #(
-        module_name(entry.0, in: "src/"),
-        external_lines(entry.1) |> result.unwrap([]),
-      )
-    })
-    |> dict.from_list
-  let paths =
-    packages
-    |> list.sort(string.compare)
-    |> list.map(fn(package) { erlang_build <> "/" <> package <> "/ebin" })
+  let paths = code_paths(packages)
   let arguments =
     list.flatten([
       ["-noshell", "-pa", ..paths],
@@ -1513,25 +1506,36 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
       [package, ..measured],
       ["--", ..list.filter_map(tests, test_module)],
     ])
-  use status <- result.try(
-    run_inheriting(erl, arguments) |> result.replace_error(ErlMissing),
-  )
-  use status <- result.try(case status {
-    0 | 1 -> Ok(status)
-    _ -> Error(CoverageFailed(status))
+  use status <- result.try(case run_inheriting(erl, arguments) {
+    Ok(0) -> Ok(0)
+    Ok(1) -> Ok(1)
+    Ok(status) -> Error(CoverageFailed(status))
+    Error(Nil) -> Error(ErlMissing)
   })
-  use counts <- result.try(
-    simplifile.read(counts_path)
-    |> result.map_error(FailedToReadFile(counts_path, _)),
-  )
+  use counts <- result.try(read_file(counts_path))
   use #(e2e_status, e2e_counts) <- result.try(case e2e {
     [] -> Ok(#(0, ""))
     _ -> measure_e2e(e2e, erl:, package:, paths:, measured:, erlang_modules:)
   })
-  let #(lcov, summary) = coverage_report(counts <> e2e_counts, skipped)
+  let #(lcov, summary) =
+    coverage_report(counts <> e2e_counts, skipped_lines(contents))
   use _ <- result.try(write_file(lcov_path, lcov))
   io.println(summary)
   Ok(int.max(status, e2e_status))
+}
+
+/// The lines of `sources` to leave out of the report, by module. glance is
+/// only used to find them, so a module it cannot parse is still measured,
+/// with none of its lines skipped.
+fn skipped_lines(sources: Dict(String, String)) -> Dict(String, List(Int)) {
+  dict.to_list(sources)
+  |> list.map(fn(entry) {
+    #(
+      module_name(entry.0, in: "src/"),
+      external_lines(entry.1) |> result.unwrap([]),
+    )
+  })
+  |> dict.from_list
 }
 
 /// Compiles the package once with its lines counted, runs each command with
@@ -1553,12 +1557,10 @@ fn measure_e2e(
       measured,
       ["--", ..erlang_modules],
     ])
-  use status <- result.try(
-    run_inheriting(erl, arguments) |> result.replace_error(ErlMissing),
-  )
-  use _ <- result.try(case status {
-    0 -> Ok(Nil)
-    _ -> Error(E2ePrepareFailed(status))
+  use _ <- result.try(case run_inheriting(erl, arguments) {
+    Ok(0) -> Ok(Nil)
+    Ok(status) -> Error(E2ePrepareFailed(status))
+    Error(Nil) -> Error(ErlMissing)
   })
   use directory <- result.try(
     simplifile.current_directory()
@@ -1572,16 +1574,8 @@ fn measure_e2e(
       |> e2e_failure(command, _)
     })
   list.each(failures, io.println_error)
-  let counts_directory = e2e_path <> "/counts"
-  use files <- result.try(
-    simplifile.get_files(counts_directory)
-    |> result.map_error(FailedToReadFile(counts_directory, _)),
-  )
-  use counts <- result.try(
-    list.try_map(files, fn(file) {
-      simplifile.read(file) |> result.map_error(FailedToReadFile(file, _))
-    }),
-  )
+  use files <- result.try(files_in(e2e_path <> "/counts"))
+  use counts <- result.try(list.try_map(files, read_file))
   let status = case failures {
     [] -> 0
     _ -> 1

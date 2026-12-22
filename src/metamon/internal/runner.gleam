@@ -290,11 +290,6 @@ pub fn run_forall_morph(
 
 // ---------- iteration ----------
 
-type Step {
-  Continue
-  Stop(report_text: String)
-}
-
 type Outcome {
   Done
   Halted(report_text: String)
@@ -303,7 +298,7 @@ type Outcome {
 fn iterate_inputs(
   cfg: Settings,
   gen: Generator(a),
-  body: fn(a, InputSource, Int) -> Step,
+  body: fn(a, InputSource, Int) -> Outcome,
 ) -> Outcome {
   let run_total = total_runs(cfg)
   // The edges count towards the runs, so fewer runs than edges try only
@@ -330,14 +325,14 @@ fn iterate_inputs(
 fn run_edges(
   edges: List(a),
   index: Int,
-  body: fn(a, InputSource, Int) -> Step,
+  body: fn(a, InputSource, Int) -> Outcome,
 ) -> Outcome {
   case edges {
     [] -> Done
     [first, ..rest] ->
       case body(first, EdgeSource(index), index) {
-        Continue -> run_edges(rest, index + 1, body)
-        Stop(text) -> Halted(text)
+        Done -> run_edges(rest, index + 1, body)
+        Halted(text) -> Halted(text)
       }
   }
 }
@@ -356,7 +351,7 @@ fn run_random(
   start_index: Int,
   remaining: Int,
   s: Seed,
-  body: fn(a, InputSource, Int) -> Step,
+  body: fn(a, InputSource, Int) -> Outcome,
 ) -> Outcome {
   case remaining <= 0 {
     True -> Done
@@ -372,7 +367,7 @@ fn run_random(
           start_index,
         )
       {
-        Continue ->
+        Done ->
           run_random(
             gen,
             sizes,
@@ -381,7 +376,7 @@ fn run_random(
             rest_seed,
             body,
           )
-        Stop(text) -> Halted(text)
+        Halted(text) -> Halted(text)
       }
     }
   }
@@ -450,16 +445,16 @@ fn check_step(
   input: a,
   source: InputSource,
   run_index: Int,
-) -> Step {
+) -> Outcome {
   // Annotations describe one run; coverage accumulates across runs.
   annotate.reset()
   coverage.count_run()
   case check.verdict(input) {
-    Passed -> Continue
-    failed -> {
+    Passed -> Done
+    Failed(_) as failed -> {
       let notes =
         record_regression_for(cfg, check.regression_key, source, input)
-      Stop(shrunk_failure(
+      Halted(shrunk_failure(
         cfg,
         gen,
         check,
@@ -484,14 +479,14 @@ fn finish(outcome: Outcome) -> Nil {
   }
 }
 
-/// Shrink a failing input and render the report. The annotations are
-/// rebuilt from one more run on the reported input so they describe that
-/// input, not the shrink attempts.
 /// The first failing input of a run and how it failed.
 type Found(a) {
   Found(input: a, verdict: Verdict, source: InputSource, run_index: Int)
 }
 
+/// Shrink a failing input and render the report. The annotations are
+/// rebuilt from one more run on the reported input so they describe that
+/// input, not the shrink attempts.
 fn shrunk_failure(
   cfg: Settings,
   gen: Generator(a),
@@ -795,29 +790,23 @@ fn record_regression_for(
   case cfg.regression_file {
     None -> []
     Some(path) -> {
-      let edge_index = case source {
-        EdgeSource(i) -> Some(i)
-        RandomSource(..) -> None
-      }
-      let #(seed_value, size, max_size) = case source {
-        EdgeSource(_) -> #(seed_module.state(cfg.seed), 0, cfg.max_size)
-        RandomSource(s, sz, max) -> #(s, sz, max)
-      }
-      let run_index = case source {
-        EdgeSource(i) -> i
-        RandomSource(..) -> 0
-      }
-      let entry =
+      let base =
         regression.Entry(
-          mr_name: mr_name,
-          config_seed: seed_value,
-          run_index: run_index,
-          size: size,
-          max_size: max_size,
-          edge_index: edge_index,
+          mr_name:,
+          config_seed: seed_module.state(cfg.seed),
+          run_index: 0,
+          size: 0,
+          max_size: cfg.max_size,
+          edge_index: None,
           note: Some(string.inspect(input)),
           recorded: int.to_string(now_microseconds()),
         )
+      let entry = case source {
+        EdgeSource(index) ->
+          regression.Entry(..base, run_index: index, edge_index: Some(index))
+        RandomSource(seed_value:, size:, max_size:) ->
+          regression.Entry(..base, config_seed: seed_value, size:, max_size:)
+      }
       case append_regression_entry(path, regression.render(entry)) {
         Ok(Nil) -> []
         Error(error) -> [
