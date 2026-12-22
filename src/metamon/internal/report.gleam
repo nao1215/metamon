@@ -256,10 +256,7 @@ fn body_lines(report: FailureReport) -> List(String) {
     Some(_), None -> [
       "  diff (source_output vs follow-up_output):\n"
       <> indent(
-        diff.render(diff.diff_inspected(
-          report.source_output,
-          report.followup_output,
-        )),
+        diff.render(report.source_output, report.followup_output),
         "    ",
       ),
     ]

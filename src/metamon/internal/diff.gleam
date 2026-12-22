@@ -1,57 +1,28 @@
-//// Structural diff for failure reports. Compares two values
-//// element-by-element and produces a tree that the formatter can
-//// render compactly.
-////
-//// The implementation is type-erased: it inspects the dynamic shape
-//// of each side via `string.inspect`. This is sufficient for the
-//// failure-report use case (we only need to *display* the diff, not
-//// reason about it programmatically), and avoids requiring users to
-//// supply per-type formatters.
+//// The diff of two outputs in a failure report. It works on the texts
+//// `string.inspect` gives, so it needs no formatter per type: two lists or
+//// two tuples are compared element by element, anything else as a whole.
 
 import gleam/int
 import gleam/list
 import gleam/string
 
-/// One node in a diff tree.
-pub type Diff {
-  /// Both sides identical at this position.
-  Same(rendered: String)
-
-  /// Sides differ — show both rendered values.
-  Differ(left: String, right: String)
-
-  /// Element-wise diff for lists.
-  ListDiff(items: List(IndexedDiff))
-
-  /// Element-wise diff for tuples.
-  TupleDiff(items: List(IndexedDiff))
-}
-
-/// A list element together with its position.
-pub type IndexedDiff {
-  IndexedDiff(index: Int, diff: Diff)
-}
-
-/// Diff two values already rendered with `string.inspect`. Equal
-/// renderings collapse to `Same`; lists and tuples are compared element
-/// by element; anything else becomes a single `Differ`.
-pub fn diff_inspected(left: String, right: String) -> Diff {
-  case left == right {
-    True -> Same(rendered: left)
-    False -> shape_aware_diff(left, right)
-  }
-}
-
-fn shape_aware_diff(l_str: String, r_str: String) -> Diff {
-  case
-    is_list_inspect(l_str),
-    is_list_inspect(r_str),
-    is_tuple_inspect(l_str),
-    is_tuple_inspect(r_str)
-  {
-    True, True, _, _ -> list_diff_from_inspect(l_str, r_str)
-    _, _, True, True -> tuple_diff_from_inspect(l_str, r_str)
-    _, _, _, _ -> Differ(left: l_str, right: r_str)
+/// Render the differences of two values rendered with `string.inspect`:
+/// `= ` before a text both sides share, `- ` and `+ ` before the left and
+/// the right text otherwise. The elements of two lists come under `[#0]`,
+/// `[#1]` and so on, those of two tuples under `#.0`, `#.1` and so on, with
+/// `·` for an element only one side has.
+pub fn render(left: String, right: String) -> String {
+  let both = fn(is_shape) { is_shape(left) && is_shape(right) }
+  case left == right, both(is_list_inspect), both(is_tuple_inspect) {
+    False, True, _ ->
+      render_items(list_items(left), list_items(right), fn(index) {
+        "[#" <> index <> "]"
+      })
+    False, _, True ->
+      render_items(tuple_items(left), tuple_items(right), fn(index) {
+        "#." <> index
+      })
+    _, _, _ -> render_pair(left, right, "")
   }
 }
 
@@ -63,79 +34,50 @@ fn is_tuple_inspect(s: String) -> Bool {
   string.starts_with(s, "#(") && string.ends_with(s, ")")
 }
 
-fn list_diff_from_inspect(left: String, right: String) -> Diff {
-  let l_items = split_top_level(left)
-  let r_items = split_top_level(right)
-  ListDiff(items: zip_items(l_items, r_items, 0))
+fn list_items(inspected: String) -> List(String) {
+  split_top_level(inspected |> string.drop_start(1) |> string.drop_end(1))
 }
 
-fn tuple_diff_from_inspect(left: String, right: String) -> Diff {
-  // `#(...)` → drop the leading `#` then reuse the bracket-stripping
-  // path. `split_top_level` accepts an arbitrary `(...)` body too.
-  let l_inner = drop_tuple_prefix(left)
-  let r_inner = drop_tuple_prefix(right)
-  let l_items = split_top_level(l_inner)
-  let r_items = split_top_level(r_inner)
-  TupleDiff(items: zip_items(l_items, r_items, 0))
+fn tuple_items(inspected: String) -> List(String) {
+  split_top_level(inspected |> string.drop_start(2) |> string.drop_end(1))
 }
 
-fn drop_tuple_prefix(inspected: String) -> String {
-  case string.starts_with(inspected, "#(") {
-    True -> "(" <> string.drop_start(inspected, 2)
-    False -> inspected
-  }
-}
-
-fn zip_items(
+fn render_items(
   left: List(String),
   right: List(String),
-  index: Int,
-) -> List(IndexedDiff) {
+  label: fn(String) -> String,
+) -> String {
+  pad_and_zip(left, right, [])
+  |> list.index_map(fn(pair, index) {
+    label(int.to_string(index)) <> "\n" <> render_pair(pair.0, pair.1, "  ")
+  })
+  |> string.join("\n")
+}
+
+/// The elements in pairs, with `·` where one side has run out.
+fn pad_and_zip(
+  left: List(String),
+  right: List(String),
+  acc: List(#(String, String)),
+) -> List(#(String, String)) {
   case left, right {
-    [], [] -> []
-    [], [r, ..rs] -> [
-      IndexedDiff(index: index, diff: Differ(left: "·", right: r)),
-      ..zip_items([], rs, index + 1)
-    ]
-    [l, ..ls], [] -> [
-      IndexedDiff(index: index, diff: Differ(left: l, right: "·")),
-      ..zip_items(ls, [], index + 1)
-    ]
-    [l, ..ls], [r, ..rs] -> {
-      let inner = case l == r {
-        True -> Same(rendered: l)
-        False -> Differ(left: l, right: r)
-      }
-      [IndexedDiff(index: index, diff: inner), ..zip_items(ls, rs, index + 1)]
-    }
+    [], [] -> list.reverse(acc)
+    [], [r, ..rest] -> pad_and_zip([], rest, [#("·", r), ..acc])
+    [l, ..rest], [] -> pad_and_zip(rest, [], [#(l, "·"), ..acc])
+    [l, ..left], [r, ..right] -> pad_and_zip(left, right, [#(l, r), ..acc])
   }
 }
 
-fn split_top_level(inspected: String) -> List(String) {
-  // Strip the enclosing brackets and walk character-by-character,
-  // tracking nesting depth so commas inside sub-structures don't
-  // cause splits. Accepts both `[...]` (lists) and `(...)` (tuples
-  // after `drop_tuple_prefix`).
-  let inner = case
-    string.starts_with(inspected, "["),
-    string.ends_with(inspected, "]")
-  {
-    True, True ->
-      inspected
-      |> string.drop_start(1)
-      |> string.drop_end(1)
-    _, _ ->
-      case
-        string.starts_with(inspected, "("),
-        string.ends_with(inspected, ")")
-      {
-        True, True ->
-          inspected
-          |> string.drop_start(1)
-          |> string.drop_end(1)
-        _, _ -> inspected
-      }
+fn render_pair(left: String, right: String, indent: String) -> String {
+  case left == right {
+    True -> indent <> "= " <> left
+    False -> indent <> "- " <> left <> "\n" <> indent <> "+ " <> right
   }
+}
+
+/// The items of the inside of a list or a tuple: its text split at the
+/// commas outside nested values and strings.
+fn split_top_level(inner: String) -> List(String) {
   walk_and_split(string.to_graphemes(inner), Outside, 0, [], [])
 }
 
@@ -191,39 +133,4 @@ fn finish_split(acc: List(String), results: List(String)) -> List(String) {
     "" -> list.reverse(results)
     trimmed -> list.reverse([trimmed, ..results])
   }
-}
-
-/// Render a `Diff` as a human-readable multi-line string.
-pub fn render(d: Diff) -> String {
-  render_with_indent(d, "")
-}
-
-fn render_with_indent(d: Diff, indent: String) -> String {
-  case d {
-    Same(rendered) -> indent <> "= " <> rendered
-    Differ(left, right) ->
-      indent <> "- " <> left <> "\n" <> indent <> "+ " <> right
-    ListDiff(items) -> render_list_diff(items, indent, "[#")
-    TupleDiff(items) -> render_list_diff(items, indent, "#.")
-  }
-}
-
-fn render_list_diff(
-  items: List(IndexedDiff),
-  indent: String,
-  prefix: String,
-) -> String {
-  let close = case prefix {
-    "#." -> ""
-    _ -> "]"
-  }
-  list.map(items, fn(item: IndexedDiff) {
-    indent
-    <> prefix
-    <> int.to_string(item.index)
-    <> close
-    <> "\n"
-    <> render_with_indent(item.diff, indent <> "  ")
-  })
-  |> string.join("\n")
 }
