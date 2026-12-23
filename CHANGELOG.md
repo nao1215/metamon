@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-23
+
 ### Changed
 
 - `gleam run -m metamon/mutation -- run` no longer runs the whole suite three times for a mutant that lives. While it maps the tests, it also records which of them do more than compute, such as drawing a random seed, reading a file or starting a process. A mutant that lives now runs the tests that enter its function and those tests, since no other test can notice it. The whole suite still decides when a test fails alone, when `main` of the tests does more than call `gleeunit.main`, or with a Gleam older than 1.19, and the output says so. With 2 workers, 52 mutants from all modules of packkit took 464 seconds instead of 3406 and 309 mutants of sparklinekit 315 instead of 579, with the same results.
