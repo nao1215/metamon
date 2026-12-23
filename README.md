@@ -155,7 +155,7 @@ Further documentation can be found at <https://hexdocs.pm/metamon>.
 
 ## Mutation testing
 
-`gleam run -m metamon/mutation` checks the tests themselves. It changes one operator, `!` or boolean literal in a module at a time and runs the tests in a copy of the project; if they still pass, no test checks the behaviour that changed. Before the first mutant it records which tests reach each line, so a mutant runs only those tests, fastest first, and the whole suite only when they let it live.
+`gleam run -m metamon/mutation` checks the tests themselves. It changes one operator, `!` or boolean literal in a module at a time and runs the tests in a copy of the project; if they still pass, no test checks the behaviour that changed. Before the first mutant it records which tests reach each line, so a mutant runs only those tests, fastest first, and the other tests that could notice it only when they let it live.
 
 ```sh
 gleam run -m metamon/mutation -- run --workers 4
