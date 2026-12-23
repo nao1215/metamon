@@ -14,6 +14,7 @@ import gleam/string
 /// One change to one module. `line` is 1-based. `text` is the trimmed source
 /// line and `column` is the byte offset of the change in that trimmed line,
 /// so the pair identifies a mutant even after the code moves to another line.
+/// `function_lines` is the first and the last line of the function.
 pub type Mutant {
   Mutant(
     file: String,
@@ -24,6 +25,7 @@ pub type Mutant {
     text: String,
     column: Int,
     function: String,
+    function_lines: #(Int, Int),
     mutator: String,
   )
 }
@@ -43,9 +45,13 @@ pub fn find(
   parsed.functions
   |> list.flat_map(fn(definition) {
     let function = definition.definition
+    let lines = #(
+      line_number(bytes, function.location.start),
+      line_number(bytes, function.location.end),
+    )
     function.body
     |> list.flat_map(statement_edits(_, bytes))
-    |> list.filter_map(to_mutant(_, file, function.name, bytes))
+    |> list.filter_map(to_mutant(_, file, function.name, lines, bytes))
   })
   |> list.sort(fn(left, right) { int.compare(left.offset, right.offset) })
 }
@@ -72,6 +78,7 @@ fn to_mutant(
   edit: Edit,
   file: String,
   function: String,
+  function_lines: #(Int, Int),
   source: BitArray,
 ) -> Result(Mutant, Nil) {
   use original <- result.try(slice_text(source, edit.offset, edit.length))
@@ -89,6 +96,7 @@ fn to_mutant(
     text:,
     column:,
     function:,
+    function_lines:,
     mutator:,
   )
 }
@@ -100,6 +108,13 @@ fn slice_text(
 ) -> Result(String, Nil) {
   bit_array.slice(source, offset, length)
   |> result.try(bit_array.to_string)
+}
+
+/// The 1-based line of the byte at `offset`.
+fn line_number(source: BitArray, offset: Int) -> Int {
+  slice_text(source, 0, offset)
+  |> result.map(fn(before) { list.length(string.split(before, "\n")) })
+  |> result.unwrap(0)
 }
 
 fn line_at(source: BitArray, offset: Int) -> Result(#(Int, String, Int), Nil) {

@@ -13,7 +13,8 @@ import metamon
 import metamon/generator
 import metamon/internal/mutant
 import metamon/internal/mutation.{
-  CompileError, Killed, Lived, Part, Results, Row, TimedOut, Whole,
+  ByCovering, ByDeciding, ByEndless, BySuite, CompileError, Killed, Lived, Part,
+  Results, Row, TimedOut, Whole,
 }
 import metamon/internal/test_map
 import simplifile
@@ -121,6 +122,16 @@ pub fn line_text_and_column_identify_the_change_test() {
   assert first.text == "a + a + a"
   assert #(first.column, second.column) == #(2, 6)
   assert first.function == "f"
+}
+
+pub fn a_mutant_knows_the_lines_of_its_function_test() {
+  let assert Ok([first, second]) =
+    mutant.find(
+      file: "src/m.gleam",
+      source: "/// Doc.\npub fn f(a) {\n  a + 1\n}\n\nfn g(a) { a - 1 }\n",
+    )
+  assert first.function_lines == #(2, 4)
+  assert second.function_lines == #(6, 6)
 }
 
 pub fn a_module_glance_cannot_parse_is_an_error_test() {
@@ -858,6 +869,13 @@ pub fn only_survivors_are_listed_after_the_marks_test() {
   assert mutation.survivor_lines(rows) == ["LIVED src/a.gleam:2 + -> -"]
 }
 
+pub fn the_evidence_line_counts_each_kind_test() {
+  assert mutation.evidence_line([
+      ByCovering, ByDeciding, ByCovering, BySuite, ByCovering, BySuite,
+    ])
+    == "decided 3 by the tests that reach the mutant, 1 by every test that could notice it, 0 by a test that never ends and 2 by the whole suite"
+}
+
 pub fn the_map_line_gives_whole_seconds_test() {
   assert mutation.mapped_line(383, 1000, 3999)
     == "mapped 383 tests to the lines they reach in 2s"
@@ -897,4 +915,245 @@ pub fn the_failed_test_is_read_from_the_last_line_test() {
     == Some(fast)
   assert mutation.failed_test("m_test:fast_test:2000\nnoise\n", tests) == None
   assert mutation.failed_test("", tests) == None
+}
+
+pub fn only_a_plain_main_leaves_nothing_but_the_tests_test() {
+  assert mutation.plain_main(
+    "import gleeunit\npub fn main() -> Nil {\n  gleeunit.main()\n}\n",
+  )
+  assert !mutation.plain_main(
+    "pub fn main() {\n  set_up()\n  gleeunit.main()\n}\n",
+  )
+  assert !mutation.plain_main("pub fn main() {\n  other.main()\n}\n")
+  assert !mutation.plain_main("pub fn run() {\n  gleeunit.main()\n}\n")
+  assert !mutation.plain_main("pub fn")
+}
+
+pub fn tests_that_take_half_the_timeout_need_the_whole_suite_test() {
+  assert mutation.fits_the_suite(30_000, 60)
+  assert !mutation.fits_the_suite(30_001, 60)
+}
+
+pub fn an_endless_test_fails_a_suite_that_has_53_seconds_left_test() {
+  assert mutation.waits_for_a_test(7000, 60)
+  assert !mutation.waits_for_a_test(7001, 60)
+  assert mutation.waits_for_a_test(84_000, 336)
+}
+
+pub fn the_map_names_the_effect_of_each_test_test() {
+  use <- on_erlang
+  let output = "build/coverage-test/map.tsv"
+  let assert Ok(Nil) = simplifile.create_directory_all("build/coverage-test")
+  let assert Ok(packages) = simplifile.read_directory("build/dev/erlang")
+  let paths =
+    list.map(packages, fn(package) { "build/dev/erlang/" <> package <> "/ebin" })
+  let assert Ok(#(0, _)) =
+    run_command(
+      "erl",
+      list.flatten([
+        ["-noshell", "-pa", ..paths],
+        ["-eval", "metamon_tests:map().", "-extra", output, "metamon", "0", "1"],
+        ["coverage_fixture", "--", "effects_fixture", "coverage_fixture"],
+      ]),
+      in: ".",
+      with: [],
+    )
+  let assert Ok(text) = simplifile.read(output)
+  let map = test_map.parse(text)
+  assert map.complete
+  let open =
+    list.map(test_map.open_tests(map), fn(test_case) { test_case.function })
+  assert list.sort(open, string.compare)
+    == ["draws_a_seed_test", "reads_a_file_test"]
+}
+
+// Deciding a mutant ----------------------------------------------------------
+
+fn test_case(name: String) {
+  test_map.TestCase(module: "m", function: name, microseconds: 1)
+}
+
+fn stopped(status: Int, name: String) {
+  Ok(#(status, "noise\nm:" <> name <> ":2000\n"))
+}
+
+/// Decides a mutant that `closed` and `opened` reach, with `other` entering
+/// its function too. `run` and `run_long` answer for the names of the tests
+/// they get, the suite takes a second and may take a minute, and a mutant the
+/// whole suite decides has timed out, which no other answer here gives.
+fn decided(run, run_long, elapsed: Int) {
+  let names = fn(tests: List(test_map.TestCase)) {
+    list.map(tests, fn(test_case) { test_case.function })
+  }
+  let opened = test_case("opened")
+  mutation.decide(
+    [test_case("closed"), opened],
+    Some(
+      test_map.Deciding(first: [test_case("other"), opened], again: [opened]),
+    ),
+    clean: 1000,
+    timeout: 60,
+    started: 5000,
+    actions: actions(
+      fn(tests) { run(names(tests)) },
+      fn(test_case: test_map.TestCase) { run_long(test_case.function) },
+      elapsed,
+    ),
+  )
+}
+
+/// Actions on a copy that builds, `elapsed` milliseconds after the start at 5000.
+fn actions(run, run_long, elapsed: Int) {
+  mutation.Actions(
+    build: fn() { Ok(Nil) },
+    run:,
+    run_long:,
+    whole: fn() { TimedOut },
+    now: fn() { 5000 + elapsed },
+  )
+}
+
+fn passes(_) {
+  Ok(#(0, ""))
+}
+
+pub fn a_mutant_every_test_passes_with_lives_test() {
+  assert decided(passes, passes, 0) == #(Lived, ByDeciding)
+}
+
+pub fn a_failing_closed_test_kills_at_once_test() {
+  let run = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(10, "closed")
+      _ -> passes(names)
+    }
+  }
+  assert decided(run, passes, 0) == #(Killed, ByCovering)
+}
+
+pub fn a_failing_open_test_has_to_fail_again_alone_test() {
+  let run = fn(alone) {
+    fn(names) {
+      case names {
+        ["closed", "opened"] -> stopped(10, "opened")
+        ["opened"] -> alone
+        _ -> passes(names)
+      }
+    }
+  }
+  assert decided(run(stopped(10, "opened")), passes, 0) == #(Killed, ByCovering)
+  assert decided(run(passes(Nil)), passes, 0) == #(TimedOut, BySuite)
+  assert decided(run(stopped(11, "opened")), passes, 0) == #(TimedOut, BySuite)
+}
+
+pub fn a_failure_without_a_known_test_needs_the_suite_test() {
+  let run = fn(status) { fn(_) { stopped(status, "unknown") } }
+  assert decided(run(10), passes, 0) == #(TimedOut, BySuite)
+  assert decided(run(11), passes, 0) == #(TimedOut, BySuite)
+  assert decided(run(2), passes, 0) == #(TimedOut, BySuite)
+}
+
+pub fn a_test_that_enters_the_function_can_kill_test() {
+  let run = fn(names) {
+    case names {
+      ["other", "opened"] -> stopped(10, "other")
+      _ -> passes(names)
+    }
+  }
+  assert decided(run, passes, 0) == #(Killed, ByDeciding)
+}
+
+pub fn a_slow_test_after_the_covering_ones_needs_the_suite_test() {
+  let run = fn(names) {
+    case names {
+      ["other", "opened"] -> stopped(11, "other")
+      _ -> passes(names)
+    }
+  }
+  assert decided(run, passes, 0) == #(TimedOut, BySuite)
+}
+
+pub fn a_retry_of_the_open_tests_can_kill_test() {
+  // The open tests run alone only in a retry and in its confirmation.
+  let run = fn(names) {
+    case names {
+      ["opened"] -> stopped(10, "opened")
+      _ -> passes(names)
+    }
+  }
+  assert decided(run, passes, 0) == #(Killed, ByDeciding)
+}
+
+pub fn tests_that_leave_the_suite_too_little_time_do_not_decide_test() {
+  assert decided(passes, passes, 30_000) == #(Lived, ByDeciding)
+  assert decided(passes, passes, 30_001) == #(TimedOut, BySuite)
+}
+
+pub fn an_endless_test_kills_test() {
+  let run = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(11, "closed")
+      _ -> passes(names)
+    }
+  }
+  let endless = fn(name) { stopped(11, name) }
+  assert decided(run, endless, 0) == #(Killed, ByEndless)
+  assert decided(run, passes, 0) == #(TimedOut, BySuite)
+  // A suite of ten seconds has no time left for a test stopped after 50.
+  assert mutation.decide(
+      [test_case("closed")],
+      Some(test_map.Deciding(first: [], again: [])),
+      clean: 10_000,
+      timeout: 60,
+      started: 5000,
+      actions: actions(
+        fn(_) { stopped(11, "closed") },
+        fn(_) { endless("closed") },
+        0,
+      ),
+    )
+    == #(TimedOut, BySuite)
+}
+
+pub fn without_a_narrow_choice_only_a_repeated_failure_kills_test() {
+  let decide = fn(covering, run) {
+    mutation.decide(
+      covering,
+      None,
+      clean: 1000,
+      timeout: 60,
+      started: 5000,
+      actions: actions(run, fn(_) { stopped(11, "closed") }, 0),
+    )
+  }
+  let closed = [test_case("closed"), test_case("opened")]
+  let once = fn(tests) {
+    case tests {
+      [_] -> passes(tests)
+      _ -> stopped(10, "closed")
+    }
+  }
+  assert decide([], passes) == #(TimedOut, BySuite)
+  assert decide([], fn(_) { stopped(10, "closed") }) == #(TimedOut, BySuite)
+  assert decide(closed, passes) == #(TimedOut, BySuite)
+  assert decide(closed, once) == #(TimedOut, BySuite)
+  assert decide(closed, fn(_) { stopped(10, "closed") })
+    == #(Killed, ByCovering)
+  assert decide(closed, fn(_) { stopped(11, "closed") }) == #(TimedOut, BySuite)
+}
+
+pub fn a_mutant_that_does_not_build_runs_no_test_test() {
+  let actions =
+    mutation.Actions(..actions(passes, passes, 0), build: fn() {
+      Error(CompileError)
+    })
+  assert mutation.decide(
+      [],
+      Some(test_map.Deciding(first: [], again: [])),
+      clean: 1000,
+      timeout: 60,
+      started: 5000,
+      actions:,
+    )
+    == #(CompileError, ByCovering)
 }

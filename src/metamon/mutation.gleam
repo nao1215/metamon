@@ -1,8 +1,8 @@
 //// Mutation testing for the project in the current directory: change one
 //// operator, `!` or boolean literal in a module under `src/` at a time and
 //// see whether the tests notice. Each mutant runs the tests that reach its
-//// line first and the whole suite only when they let it live. Run it on the
-//// Erlang target; the
+//// line first, and every other test that could notice it only when they let
+//// it live. Run it on the Erlang target; the
 //// [Mutation testing](mutation.html) page lists the commands and the files.
 ////
 //// ```sh

@@ -21,11 +21,14 @@
 %% share K of N runs every N-th test, starting at the K-th counted from 0,
 %% so that copies of the project can map the tests in parallel; the indices
 %% are those of the whole list. Writes one line per test,
-%% "test<TAB>index<TAB>module<TAB>function<TAB>microseconds<TAB>status",
-%% then one line per line of a measured module,
-%% "line<TAB>module<TAB>line<TAB>index,index,...", listing the tests that
-%% reach it; a line no test reaches has an empty list. Halts with 0 when
-%% every test passed alone, 10 when one did not, and 2 when measuring failed.
+%% "test<TAB>index<TAB>module<TAB>function<TAB>microseconds<TAB>status<TAB>effect",
+%% where the effect is what `watch/1` saw the test do, then one line per line
+%% of a measured module, "line<TAB>module<TAB>line<TAB>index,index,...",
+%% listing the tests that reach it; a line no test reaches has an empty list.
+%% "start<TAB>module<TAB>line" is a line that ran before the first test, and
+%% "generator<TAB>module" a test module with an eunit generator. Halts with 0
+%% when every test passed alone, 10 when one did not, and 2 when measuring
+%% failed.
 map() ->
     try
         io:setopts(standard_io, [binary, {encoding, utf8}]),
@@ -35,40 +38,47 @@ map() ->
             lists:splitwith(fun(A) -> A =/= "--" end, Rest),
         Counter = instrument([list_to_atom(N) || N <- Measured]),
         {ok, _} = application:ensure_all_started(list_to_atom(Package)),
-        Tests = tests([list_to_atom(T) || T <- TestModules]),
+        Loaded = [list_to_atom(T) || T <- TestModules],
+        Tests = tests(Loaded),
         Sink = null_group_leader(),
+        AtStart = [Key || {Key, Calls} <- counts(Counter), Calls > 0],
+        trace_effects(),
         %% Counted code runs slower, several times so under `cover`, so each
         %% test gets 500 seconds, as `coverage` gives it.
         Runs = lists:map(
             fun({Index, {M, F}}) ->
                 reset(Counter),
                 Started = erlang:monotonic_time(microsecond),
-                Status = run_one(M, F, 500000, Sink),
+                {Status, Effect} = watch_one(M, F, 500000, Sink),
                 Elapsed = erlang:monotonic_time(microsecond) - Started,
                 Reached = [Key || {Key, Calls} <- counts(Counter), Calls > 0],
-                {Index, M, F, Elapsed, Status, Reached}
+                {Index, M, F, Elapsed, Status, Effect, Reached}
             end,
             [{I, T} || {I, T} <- lists:zip(lists:seq(0, length(Tests) - 1), Tests),
                        I rem list_to_integer(Shares) =:= list_to_integer(Share)]),
         ByLine = lists:foldl(
-            fun({Index, _, _, _, _, Reached}, Acc) ->
+            fun({Index, _, _, _, _, _, Reached}, Acc) ->
                 lists:foldl(fun(Key, A) ->
                                 maps:update_with(Key, fun(L) -> [Index | L] end,
                                                  [Index], A)
                             end, Acc, Reached)
             end, #{}, Runs),
         Executable = lists:usort([Key || {Key, _} <- counts(Counter)]),
-        TestLines = [io_lib:format("test\t~B\t~s\t~s\t~B\t~s~n",
-                                   [Index, M, F, Elapsed, Status])
-                     || {Index, M, F, Elapsed, Status, _} <- Runs],
+        TestLines = [io_lib:format("test\t~B\t~s\t~s\t~B\t~s\t~s~n",
+                                   [Index, M, F, Elapsed, Status, Effect])
+                     || {Index, M, F, Elapsed, Status, Effect, _} <- Runs],
+        StartLines = [io_lib:format("start\t~s\t~B~n", [Module, Line])
+                      || {Module, Line} <- AtStart],
+        Generators = [io_lib:format("generator\t~s~n", [M])
+                      || M <- Loaded, has_generator(M)],
         LineLines = [io_lib:format("line\t~s\t~B\t~s~n",
                                    [Module, Line,
                                     lists:join(",", [integer_to_list(I)
                                                      || I <- lists:reverse(
                                                                maps:get({Module, Line}, ByLine, []))])])
                      || {Module, Line} <- Executable],
-        ok = file:write_file(Output, [TestLines, LineLines]),
-        Failed = [{M, F, Status} || {_, M, F, _, Status, _} <- Runs, Status =/= pass],
+        ok = file:write_file(Output, [TestLines, LineLines, StartLines, Generators]),
+        Failed = [{M, F, Status} || {_, M, F, _, Status, _, _} <- Runs, Status =/= pass],
         [io:format(standard_error, "~s:~s ~s when run alone~n", [M, F, Status])
          || {M, F, Status} <- Failed],
         erlang:halt(case Failed of [] -> 0; _ -> 10 end)
@@ -175,11 +185,21 @@ tests(Modules) ->
         {F, 0} <- M:module_info(exports),
         lists:suffix("_test", atom_to_list(F))].
 
+has_generator(M) ->
+    {module, M} =:= code:ensure_loaded(M) andalso
+        lists:any(fun({F, _}) -> lists:suffix("_test_", atom_to_list(F)) end,
+                  M:module_info(exports)).
+
 %% Run M:F() in a process of its own, as eunit does, with its output thrown
 %% away. Returns pass, fail or timeout.
 run_one(M, F, Limit, Sink) ->
+    run_one(M, F, Limit, Sink, fun() -> ok end).
+
+%% The process of the test calls Prepare before the test.
+run_one(M, F, Limit, Sink, Prepare) ->
     {Pid, Ref} = spawn_monitor(fun() ->
         group_leader(Sink, self()),
+        Prepare(),
         M:F(),
         exit(normal)
     end),
@@ -191,6 +211,107 @@ run_one(M, F, Limit, Sink) ->
         exit(Pid, kill),
         timeout
     end.
+
+%% The result of `run_one/4`, and what the test did apart from computing:
+%%
+%% closed  nothing, so its result depends only on the code it runs
+%% getenv  it read environment variables
+%% setenv  it changed them
+%% open    it could read or change something outside its own process, or got
+%%         a value that differs between runs
+watch_one(M, F, Limit, Sink) ->
+    Watcher = spawn_link(fun() -> watch(Sink, closed) end),
+    Status = run_one(M, F, Limit, Sink, fun() ->
+        erlang:trace(self(), true, [call, send, procs, {tracer, Watcher}])
+    end),
+    Ref = erlang:trace_delivered(all),
+    receive {trace_delivered, all, Ref} -> ok end,
+    Watcher ! {effect, self()},
+    receive {effect, Watcher, Effect} -> {Status, Effect} end.
+
+%% Collects the effect of one test from its trace. Once the test is open
+%% nothing else matters, so the trace is turned off.
+watch(Sink, Effect) ->
+    receive
+        {effect, From} ->
+            From ! {effect, self(), Effect};
+        Event ->
+            case {effect(Event, Sink), Effect} of
+                {none, _} -> watch(Sink, Effect);
+                {_, open} -> watch(Sink, open);
+                {getenv, setenv} -> watch(Sink, setenv);
+                {open, _} ->
+                    %% The process may have ended already.
+                    try erlang:trace(element(2, Event), false, [all])
+                    catch error:badarg -> ok
+                    end,
+                    watch(Sink, open);
+                {New, _} -> watch(Sink, New)
+            end
+    end.
+
+effect({trace, _, send, _, Sink}, Sink) -> none;
+effect({trace, _, send, _, _}, _) -> open;
+effect({trace, _, send_to_non_existing_process, _, _}, _) -> open;
+effect({trace, _, call, {os, F, _}}, _) when F =:= getenv; F =:= env -> getenv;
+effect({trace, _, call, {os, F, _}}, _) when F =:= putenv; F =:= unsetenv -> setenv;
+effect({trace, _, call, _}, _) -> open;
+effect({trace, _, spawn, _, _}, _) -> open;
+effect(_, _) -> none.
+
+%% The modules of kernel, stdlib and the runtime that only compute. A call to
+%% any other module that comes with Erlang counts as an effect. An effect of
+%% `erts_internal` starts at a function of `erlang`, which is traced there.
+-define(PURE, [array, base64, binary, dict, digraph, erl_anno, erl_parse,
+               erl_scan, error_handler, filename, gb_sets, gb_trees, io,
+               io_lib, io_lib_format, io_lib_fread, io_lib_pretty, json,
+               lists, maps, math, orddict, ordsets, proplists, queue, re,
+               sets, string, unicode, unicode_util, uri_string, zlib,
+               erlang, erts_internal, crypto, calendar]).
+
+%% The functions of `crypto` that give the same result for the same
+%% arguments; the others can draw random bytes.
+-define(PURE_CRYPTO, [hash, hash_init, hash_update, hash_final, hash_equals,
+                      hash_info, mac, mac_init, mac_update, mac_final, macN,
+                      mac_finalN, pbkdf2_hmac, exor, bytes_to_integer,
+                      crypto_one_time, crypto_one_time_aead, crypto_init,
+                      crypto_update, crypto_final, cipher_info, supports,
+                      block_encrypt, block_decrypt]).
+
+%% The built-in functions of `erlang` that read a clock, a name, a port or
+%% another process, or that give a new value on every call.
+-define(ERLANG_EFFECTS, [cancel_timer, date, halt, list_to_pid, list_to_ref, localtime,
+                         memory, monotonic_time, now, open_port, ports,
+                         process_info, processes, read_timer, register,
+                         registered, send_after, start_timer, statistics,
+                         system_flag, system_time, time, time_offset,
+                         timestamp, unique_integer, universaltime,
+                         unregister, whereis]).
+
+%% Trace every call that makes a test open. All modules are loaded first,
+%% because loading one is a message to the code server.
+trace_effects() ->
+    Applications = [kernel, stdlib, crypto],
+    [application:load(A) || A <- Applications],
+    Erlang = lists:append([Modules || A <- Applications,
+                                      {ok, Modules} <- [application:get_key(A, modules)]]),
+    Packages = [D || D <- code:get_path(), not lists:prefix(code:root_dir(), D)],
+    Compiled = [list_to_atom(filename:basename(File, ".beam"))
+                || D <- Packages, File <- filelib:wildcard("*.beam", D)],
+    [code:ensure_loaded(M) || M <- Erlang ++ Compiled],
+    Own = maps:from_keys(Compiled, true),
+    [erlang:trace_pattern({M, '_', '_'}, true, [])
+     || {M, _} <- code:all_loaded(),
+        case Own of
+            %% C code of a package can do anything.
+            #{M := _} -> proplists:is_defined(on_load, M:module_info(attributes));
+            _ -> not lists:member(M, ?PURE)
+        end],
+    [erlang:trace_pattern({erlang, F, '_'}, true, []) || F <- ?ERLANG_EFFECTS],
+    [erlang:trace_pattern({crypto, F, A}, true, [])
+     || code:ensure_loaded(crypto) =:= {module, crypto},
+        {F, A} <- crypto:module_info(exports), not lists:member(F, ?PURE_CRYPTO)],
+    ok.
 
 %% An IO server that accepts every write and has nothing to read.
 null_group_leader() ->

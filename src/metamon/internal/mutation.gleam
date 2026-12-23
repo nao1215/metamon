@@ -16,7 +16,7 @@ import gleam/result
 import gleam/set
 import gleam/string
 import metamon/internal/mutant.{type Mutant}
-import metamon/internal/test_map.{type TestCase, type TestMap}
+import metamon/internal/test_map.{type Deciding, type TestCase, type TestMap}
 import simplifile
 
 const results_path: String = "build/mutation/results.json"
@@ -136,7 +136,7 @@ pub const usage: String =
   run [--workers N] [--shard K/N] [--exclude FILE]... [FILE]...
       Mutate the given modules, or every module under src/, and write
       build/mutation/results.json. Each mutant runs the tests that reach its
-      line, then the whole suite if it lives. With --shard K/N, run only
+      line, then, if it lives, every other test that could notice it. With --shard K/N, run only
       part K of N.
   list [--shard K/N] [--exclude FILE]... [FILE]...
       Print the mutants without running them.
@@ -450,13 +450,14 @@ fn run(
   // Copies left behind by an interrupted run.
   use _ <- result.try(delete_if_present(work_root))
   use projects <- result.try(copy_projects(workers))
-  use timeout <- result.try(measure_unmutated(projects, timeout_command))
+  use clean <- result.try(measure_unmutated(projects, timeout_command))
+  let timeout = mutant_timeout(clean)
   let mapping = case mutants {
     [] -> None
     _ -> map_tests(projects, timeout_command, timeout)
   }
   let runner =
-    Runner(timeout_command:, timeout:, mapping:, dots: progress_start())
+    Runner(timeout_command:, clean:, timeout:, mapping:, dots: progress_start())
   let ran = run_mutants(projects, mutants, sources, runner)
   // The row of marks is closed before anything else is printed, an error
   // included.
@@ -464,7 +465,7 @@ fn run(
     True -> progress_end()
     False -> Nil
   }
-  use rows <- result.try(ran)
+  use #(rows, evidence) <- result.try(ran)
   use _ <- result.try(delete_if_present(work_root))
   use _ <- result.map(
     write_results(Results(files:, excluded: exclude, shard:, rows:)),
@@ -473,18 +474,19 @@ fn run(
     True -> list.each(survivor_lines(rows), io.println)
     False -> Nil
   }
+  io.println(evidence_line(evidence))
   io.println(summary_line(rows))
   0
 }
 
 /// Runs a share of `mutants` in each of `projects` at the same time and
-/// returns the rows of them all, sorted.
+/// returns the rows of them all, sorted, and what decided each.
 fn run_mutants(
   projects: List(String),
   mutants: List(Mutant),
   sources: Dict(String, String),
   runner: Runner,
-) -> Result(List(Row), MutationError) {
+) -> Result(#(List(Row), List(Evidence)), MutationError) {
   let workers = list.length(projects)
   list.index_map(projects, fn(project, worker) { #(worker, project) })
   |> parallel_map(fn(pair) {
@@ -493,15 +495,19 @@ fn run_mutants(
     |> list.try_map(run_mutant(project, _, sources, runner))
   })
   |> result.all
-  |> result.map(fn(rows) { list.flatten(rows) |> sort_rows })
+  |> result.map(fn(ran) {
+    let #(rows, evidence) = list.unzip(list.flatten(ran))
+    #(sort_rows(rows), evidence)
+  })
 }
 
-/// What every mutant of a run shares: the timeout command, the seconds the
-/// whole suite may take, the tests each line runs, and whether the progress
-/// is drawn as dots.
+/// What every mutant of a run shares: the timeout command, the milliseconds
+/// the whole suite took without a mutant and the seconds it may take with
+/// one, the tests each line runs, and whether the progress is drawn as dots.
 type Runner {
   Runner(
     timeout_command: String,
+    clean: Int,
     timeout: Int,
     mapping: Option(Mapping),
     dots: Bool,
@@ -511,6 +517,44 @@ type Runner {
 /// The tests that reach each line, and how to run some of them in a copy.
 type Mapping {
   Mapping(erl: String, package: String, paths: List(String), map: TestMap)
+}
+
+/// Which tests gave a mutant its status.
+pub type Evidence {
+  /// Those that reach it, or the compiler.
+  ByCovering
+  /// Every test that could notice it.
+  ByDeciding
+  /// One that never ends with it.
+  ByEndless
+  BySuite
+}
+
+/// The line that counts the mutants by the tests that decided them.
+pub fn evidence_line(evidence: List(Evidence)) -> String {
+  let count = fn(kind) {
+    int.to_string(list.count(evidence, fn(one) { one == kind }))
+  }
+  "decided "
+  <> count(ByCovering)
+  <> " by the tests that reach the mutant, "
+  <> count(ByDeciding)
+  <> " by every test that could notice it, "
+  <> count(ByEndless)
+  <> " by a test that never ends and "
+  <> count(BySuite)
+  <> " by the whole suite"
+}
+
+/// What the tests that reach a mutant say about it.
+type Covered {
+  Decided(Status)
+  /// They all passed.
+  Passed
+  /// This one ran past its time.
+  Slow(TestCase)
+  /// Only the whole suite can tell.
+  Undecided
 }
 
 type MapFailure {
@@ -556,12 +600,97 @@ fn map_tests(
         started,
         monotonic_milliseconds(),
       ))
-      Some(mapping)
+      case check_narrow(first, mapping, timeout_command, timeout) {
+        Ok(Nil) -> Some(mapping)
+        Error(reason) -> {
+          io.println(
+            "every survivor runs the whole suite: "
+            <> describe_not_narrow(reason),
+          )
+          Some(Mapping(..mapping, map: test_map.without_deciding(mapping.map)))
+        }
+      }
     }
     Error(failure) -> {
       io.println("every mutant runs the whole suite: " <> describe_map(failure))
       None
     }
+  }
+}
+
+/// Why a survivor needs the whole suite.
+type NotNarrow {
+  InexactLines
+  TestNotMapped
+  OtherMain(path: String)
+  OpenTestsFail
+}
+
+fn describe_not_narrow(reason: NotNarrow) -> String {
+  case reason {
+    InexactLines -> "the lines are exact only with Gleam 1.19 or later"
+    TestNotMapped -> "a test failed alone or is an eunit generator"
+    OtherMain(path:) -> path <> " does more than call gleeunit.main"
+    OpenTestsFail ->
+      "the tests that do more than compute fail without the others"
+  }
+}
+
+/// Whether the tests can be told apart well enough that a survivor does not
+/// need the whole suite, or why not.
+fn check_narrow(
+  project: String,
+  mapping: Mapping,
+  timeout_command: String,
+  timeout: Int,
+) -> Result(Nil, NotNarrow) {
+  use _ <- result.try(
+    check_gleam_version(gleam_version()) |> result.replace_error(InexactLines),
+  )
+  use _ <- result.try(case mapping.map.complete {
+    True -> Ok(Nil)
+    False -> Error(TestNotMapped)
+  })
+  let main = "test/" <> mapping.package <> "_test.gleam"
+  use _ <- result.try(
+    case simplifile.read(project <> "/" <> main) |> result.map(plain_main) {
+      Ok(True) -> Ok(Nil)
+      _ -> Error(OtherMain(main))
+    },
+  )
+  let open = test_map.open_tests(mapping.map)
+  case run_tests(project, mapping, open, timeout_command, timeout) {
+    Ok(#(0, _)) -> Ok(Nil)
+    _ -> Error(OpenTestsFail)
+  }
+}
+
+/// Whether the `main` function of a test module only calls `gleeunit.main`,
+/// so that the whole suite is the tests of the test modules and nothing else.
+pub fn plain_main(source: String) -> Bool {
+  case glance.module(source) {
+    Error(_) -> False
+    Ok(parsed) ->
+      list.any(parsed.functions, fn(definition) {
+        case definition.definition {
+          glance.Function(
+            name: "main",
+            body: [
+              glance.Expression(glance.Call(
+                function: glance.FieldAccess(
+                  container: glance.Variable(name: "gleeunit", ..),
+                  label: "main",
+                  ..,
+                ),
+                arguments: [],
+                ..,
+              )),
+            ],
+            ..,
+          ) -> True
+          _ -> False
+        }
+      })
   }
 }
 
@@ -702,20 +831,20 @@ fn map_share(
   |> result.replace_error(NotReadable(map_path))
 }
 
-/// Runs the tests once without a mutation and returns the timeout for each
-/// mutant: four times as long as the clean run, and at least a minute.
+/// Runs the tests once without a mutation and returns how many milliseconds
+/// they took.
 fn measure_unmutated(
   projects: List(String),
   timeout_command: String,
 ) -> Result(Int, MutationError) {
   case projects {
-    [] -> Ok(60)
+    [] -> Ok(0)
     [first, ..] -> {
       let started = monotonic_milliseconds()
       let #(status, output) = test_in(first, timeout_command, 900)
       let elapsed = monotonic_milliseconds() - started
       case status {
-        Lived -> Ok(mutant_timeout(elapsed))
+        Lived -> Ok(elapsed)
         Killed | TimedOut | CompileError -> Error(UnmutatedTestsFailed(output:))
       }
     }
@@ -810,7 +939,7 @@ fn run_mutant(
   mutant: Mutant,
   sources: Dict(String, String),
   runner: Runner,
-) -> Result(Row, MutationError) {
+) -> Result(#(Row, Evidence), MutationError) {
   let path = project <> "/" <> mutant.file
   let applied = {
     use original <- result.try(dict.get(sources, mutant.file))
@@ -819,13 +948,13 @@ fn run_mutant(
   }
   // A copy whose module cannot be written or restored would run every later
   // mutant of this worker against the wrong source, so the run stops.
-  use status <- result.map(case applied {
-    Error(Nil) -> Ok(CompileError)
+  use #(status, evidence) <- result.map(case applied {
+    Error(Nil) -> Ok(#(CompileError, ByCovering))
     Ok(#(original, mutated)) -> {
       use _ <- result.try(write_file(path, mutated))
-      let status = mutant_status(project, mutant, runner)
+      let decided = mutant_status(project, mutant, runner)
       use _ <- result.map(write_file(path, original))
-      status
+      decided
     }
   })
   let row =
@@ -842,63 +971,230 @@ fn run_mutant(
     True -> progress_mark(status_mark(status), status_color(status))
     False -> io.println(row_line(row))
   }
-  row
+  #(row, evidence)
 }
 
-/// Runs the tests that reach the mutant first, fastest first and stopping at
-/// the first failure. A mutant they let live, or one that no test is known
-/// to reach, runs the whole suite, and lives only when it passes that every
-/// time.
-fn mutant_status(project: String, mutant: Mutant, runner: Runner) -> Status {
+fn mutant_status(
+  project: String,
+  mutant: Mutant,
+  runner: Runner,
+) -> #(Status, Evidence) {
+  let Runner(timeout_command:, clean:, timeout:, mapping:, ..) = runner
   let whole = fn() {
     retry_while_lived(retries, fn(_) {
-      test_in(project, runner.timeout_command, runner.timeout).0
+      test_in(project, timeout_command, timeout).0
     })
   }
-  let covering = case runner.mapping {
-    None -> []
-    Some(mapping) ->
-      test_map.covering(
-        mapping.map,
-        module_name(mutant.file, in: "src/"),
-        mutant.line,
+  case mapping {
+    None -> #(whole(), BySuite)
+    Some(mapping) -> {
+      let module = module_name(mutant.file, in: "src/")
+      let covering = test_map.covering(mapping.map, module, mutant.line)
+      let deciding =
+        test_map.deciding(mapping.map, module, mutant.function_lines, covering)
+      decide(
+        covering,
+        deciding,
+        clean:,
+        timeout:,
+        started: monotonic_milliseconds(),
+        actions: Actions(
+          build: fn() {
+            case gleam_in(project, "build", timeout_command, timeout, []) {
+              Ok(#(0, _)) -> Ok(Nil)
+              Ok(#(124, _)) | Ok(#(137, _)) -> Error(TimedOut)
+              _ -> Error(CompileError)
+            }
+          },
+          run: run_tests(project, mapping, _, timeout_command, timeout),
+          run_long: fn(test_case) {
+            let #(argument, seconds) = test_map.endless_run(test_case)
+            run_metamon_tests(
+              project,
+              mapping,
+              [argument],
+              timeout_command,
+              seconds,
+            )
+          },
+          whole:,
+          now: monotonic_milliseconds,
+        ),
       )
-  }
-  case runner.mapping, covering {
-    Some(mapping), [_, ..] ->
-      run_covering(project, mapping, covering, runner)
-      |> option.lazy_unwrap(whole)
-    _, _ -> whole()
+    }
   }
 }
 
-/// Builds the copy and runs `tests` in it. A test that fails is run again
-/// alone in a fresh `erl`, so that a test that only fails after the others
-/// does not kill the mutant; the mutant is killed when it fails both times.
-/// `None` means the whole suite decides: none of the tests failed, one ran
-/// past its time, which only says the mutant is slower, or they could not be
-/// run.
-fn run_covering(
-  project: String,
-  mapping: Mapping,
-  tests: List(TestCase),
-  runner: Runner,
-) -> Option(Status) {
-  case gleam_in(project, "build", runner.timeout_command, runner.timeout, []) {
-    Ok(#(0, _)) ->
-      case run_tests(project, mapping, tests, runner) {
-        Ok(#(10, output)) -> {
-          use failed <- option.then(failed_test(output, tests))
-          case run_tests(project, mapping, [failed], runner) {
-            Ok(#(10, _)) -> Some(Killed)
-            _ -> None
-          }
-        }
-        _ -> None
+/// The exit status and the output of `metamon_tests:run/0`.
+type Ran =
+  Result(#(Int, String), Nil)
+
+/// What `decide` does with the copy that holds the mutant.
+pub type Actions {
+  Actions(
+    /// Compiles the copy, or gives the status of a mutant that stops there.
+    build: fn() -> Result(Nil, Status),
+    /// Runs tests until one fails or takes too long.
+    run: fn(List(TestCase)) -> Ran,
+    /// Runs one test for as long as `test_map.endless_run` gives it.
+    run_long: fn(TestCase) -> Ran,
+    /// Runs the whole suite until it fails, or as often as a survivor does.
+    whole: fn() -> Status,
+    now: fn() -> Int,
+  )
+}
+
+/// Runs the tests in `covering`, which reach the mutant, and when they let it
+/// live those in `deciding`, which enter its function or are open. When those
+/// cannot tell, the whole suite decides. The suite takes `clean` milliseconds
+/// without a mutant and may take `timeout` seconds with one, and this mutant
+/// `started` at that reading of the clock.
+pub fn decide(
+  covering: List(TestCase),
+  deciding: Option(Deciding),
+  clean clean: Int,
+  timeout timeout: Int,
+  started started: Int,
+  actions actions: Actions,
+) -> #(Status, Evidence) {
+  case covering, deciding {
+    [], None -> #(actions.whole(), BySuite)
+    _, _ ->
+      case actions.build() {
+        Error(status) -> #(status, ByCovering)
+        Ok(Nil) ->
+          decide_built(covering, deciding, clean, timeout, started, actions)
       }
-    Ok(#(124, _)) | Ok(#(137, _)) -> Some(TimedOut)
-    _ -> Some(CompileError)
   }
+}
+
+fn decide_built(
+  covering: List(TestCase),
+  deciding: Option(Deciding),
+  clean: Int,
+  timeout: Int,
+  started: Int,
+  actions: Actions,
+) -> #(Status, Evidence) {
+  let suite = fn() { #(actions.whole(), BySuite) }
+  case run_confirmed(covering, deciding, actions), deciding {
+    Decided(status), _ -> #(status, ByCovering)
+    Passed, Some(deciding) ->
+      case run_deciding(deciding, started, timeout, actions) {
+        Some(status) -> #(status, ByDeciding)
+        None -> suite()
+      }
+    Slow(slow), Some(_) ->
+      case ends_the_suite(slow, clean, timeout, actions) {
+        True -> #(Killed, ByEndless)
+        False -> suite()
+      }
+    Passed, None | Slow(_), None | Undecided, _ -> suite()
+  }
+}
+
+/// Whether the whole suite would fail because `slow` never ends.
+fn ends_the_suite(
+  slow: TestCase,
+  clean: Int,
+  timeout: Int,
+  actions: Actions,
+) -> Bool {
+  case waits_for_a_test(clean, timeout) {
+    False -> False
+    True ->
+      case actions.run_long(slow) {
+        Ok(#(11, _)) -> True
+        _ -> False
+      }
+  }
+}
+
+/// Runs `tests` until one fails. An open test that fails is run again alone
+/// in a fresh `erl`, so that a test that only fails after the others, or
+/// because another copy of the project uses the same file, does not kill the
+/// mutant; the mutant is killed when it fails both times. A test that is not
+/// open fails alone too. A test that ran past its time only says that the
+/// mutant is slower.
+fn run_confirmed(
+  tests: List(TestCase),
+  deciding: Option(Deciding),
+  actions: Actions,
+) -> Covered {
+  let failed_for = fn(output) {
+    failed_test(output, tests) |> option.to_result(Nil)
+  }
+  let is_closed = fn(failed) {
+    case deciding {
+      Some(deciding) -> !list.contains(deciding.again, failed)
+      None -> False
+    }
+  }
+  case actions.run(tests) {
+    Ok(#(0, _)) -> Passed
+    Ok(#(11, output)) ->
+      failed_for(output) |> result.map(Slow) |> result.unwrap(Undecided)
+    Ok(#(10, output)) ->
+      case failed_for(output) {
+        Error(Nil) -> Undecided
+        Ok(failed) ->
+          case is_closed(failed) {
+            True -> Decided(Killed)
+            False ->
+              case actions.run([failed]) {
+                Ok(#(10, _)) -> Decided(Killed)
+                _ -> Undecided
+              }
+          }
+      }
+    _ -> Undecided
+  }
+}
+
+/// Runs the tests that stand in for the whole suite, and for each retry the
+/// open ones, since the result of the others cannot change. `None` when they
+/// did not decide, or when the tests of this mutant, which `started`, took so
+/// long that the whole suite could run out of time.
+fn run_deciding(
+  deciding: Deciding,
+  started: Int,
+  timeout: Int,
+  actions: Actions,
+) -> Option(Status) {
+  let run = fn(tests) {
+    case run_confirmed(tests, Some(deciding), actions) {
+      Passed -> Some(Lived)
+      Decided(status) -> Some(status)
+      Slow(_) | Undecided -> None
+    }
+  }
+  use status <- option.then(run(deciding.first))
+  case fits_the_suite(actions.now() - started, timeout) {
+    False -> None
+    True ->
+      list.repeat(deciding.again, retries)
+      |> list.fold(Some(status), fn(status, tests) {
+        case status {
+          Some(Lived) -> run(tests)
+          _ -> status
+        }
+      })
+  }
+}
+
+/// Whether a suite that takes `clean` milliseconds without a mutant has time
+/// for one test that never ends, with three seconds to spare, before its
+/// `timeout` in seconds is over. eunit stops the test after 50 seconds and
+/// leaves out the tests after it, so such a suite fails.
+pub fn waits_for_a_test(clean: Int, timeout: Int) -> Bool {
+  clean + 53_000 <= timeout * 1000
+}
+
+/// Whether the whole suite would end in time with a mutant whose tests took
+/// `elapsed` milliseconds: without the mutant it takes a quarter of `timeout`
+/// at most, so half of it is left for those tests.
+pub fn fits_the_suite(elapsed: Int, timeout: Int) -> Bool {
+  elapsed <= timeout * 1000 / 2
 }
 
 /// Runs `tests` with `metamon_tests:run/0`, for no longer than the whole
@@ -907,16 +1203,37 @@ fn run_tests(
   project: String,
   mapping: Mapping,
   tests: List(TestCase),
-  runner: Runner,
+  timeout_command: String,
+  timeout: Int,
+) -> Ran {
+  case tests {
+    [] -> Ok(#(0, ""))
+    _ ->
+      run_metamon_tests(
+        project,
+        mapping,
+        test_map.run_arguments(tests),
+        timeout_command,
+        int.min(test_map.run_timeout(tests), timeout),
+      )
+  }
+}
+
+/// Calls `metamon_tests:run/0` with the package and `arguments` in a fresh
+/// `erl` in `project`.
+fn run_metamon_tests(
+  project: String,
+  mapping: Mapping,
+  arguments: List(String),
+  timeout_command: String,
+  seconds: Int,
 ) -> Result(#(Int, String), Nil) {
-  let seconds = int.min(test_map.run_timeout(tests), runner.timeout)
   let arguments =
     list.flatten([
       [mapping.erl, "-noshell", "-pa", ..mapping.paths],
-      ["-eval", "metamon_tests:run().", "-extra", mapping.package],
-      test_map.run_arguments(tests),
+      ["-eval", "metamon_tests:run().", "-extra", mapping.package, ..arguments],
     ])
-  run_limited(runner.timeout_command, seconds, arguments, project, [
+  run_limited(timeout_command, seconds, arguments, project, [
     #("ERL_ZFLAGS", test_flags()),
   ])
 }
@@ -1470,11 +1787,7 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
   use erl <- result.try(
     find_executable("erl") |> result.replace_error(ErlMissing),
   )
-  let version = case run_command("gleam", ["--version"], in: ".", with: []) {
-    Ok(#(0, output)) -> string.trim(output)
-    _ -> "nothing"
-  }
-  use _ <- result.try(check_gleam_version(version))
+  use _ <- result.try(check_gleam_version(gleam_version()))
   use manifest <- result.try(read_file("gleam.toml"))
   use package <- result.try(
     package_name(manifest) |> result.replace_error(NoPackageName),
@@ -1522,6 +1835,13 @@ fn coverage(e2e: List(String)) -> Result(Int, MutationError) {
   use _ <- result.try(write_file(lcov_path, lcov))
   io.println(summary)
   Ok(int.max(status, e2e_status))
+}
+
+fn gleam_version() -> String {
+  case run_command("gleam", ["--version"], in: ".", with: []) {
+    Ok(#(0, output)) -> string.trim(output)
+    _ -> "nothing"
+  }
 }
 
 /// The lines of `sources` to leave out of the report, by module. glance is
