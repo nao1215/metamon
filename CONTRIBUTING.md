@@ -30,7 +30,7 @@ gleam deps download
 ### Verification
 
 ```bash
-just ci
+just all
 ```
 
 ## Development Workflow
@@ -63,20 +63,9 @@ just test     # run all tests
 just check    # format check, typecheck, build, test
 ```
 
-## Using AI Assistants (LLMs)
+## AI assistants
 
-We actively encourage the use of AI coding assistants to improve productivity and code quality. Tools like Claude Code, GitHub Copilot, and Cursor are welcome for:
-
-- Writing boilerplate code
-- Generating comprehensive test cases
-- Improving documentation
-- Refactoring existing code
-
-### Guidelines for AI-Assisted Development
-
-1. **Review all generated code**: Always review and understand AI-generated code before committing
-2. **Maintain consistency**: Ensure AI-generated code follows our coding standards
-3. **Test thoroughly**: AI-generated code must pass `just ci`
+You may use an LLM to write a contribution. Do not add a `Co-authored-by:` trailer or a "Generated with" line for an AI tool. A pull request that has one is closed, because it shows this file was not read.
 
 ## Creating Pull Requests
 
@@ -92,7 +81,7 @@ We actively encourage the use of AI coding assistants to improve productivity an
 
 3. **Quality Check**
    ```bash
-   just ci
+   just all
    ```
 
 ### Submitting Pull Request
