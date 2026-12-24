@@ -30,7 +30,7 @@ gleam deps download
 ### Verification
 
 ```bash
-just ci
+just all
 ```
 
 ## Development Workflow
@@ -81,7 +81,7 @@ You may use an LLM to write a contribution. Do not add a `Co-authored-by:` trail
 
 3. **Quality Check**
    ```bash
-   just ci
+   just all
    ```
 
 ### Submitting Pull Request
