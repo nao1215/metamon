@@ -42,6 +42,7 @@ map() ->
         Tests = tests(Loaded),
         Sink = null_group_leader(),
         AtStart = [Key || {Key, Calls} <- counts(Counter), Calls > 0],
+        read_active_mutant(),
         trace_effects(),
         %% Counted code runs slower, several times so under `cover`, so each
         %% test gets 500 seconds, as `coverage` gives it.
@@ -307,11 +308,28 @@ trace_effects() ->
             #{M := _} -> proplists:is_defined(on_load, M:module_info(attributes));
             _ -> not lists:member(M, ?PURE)
         end],
+    %% A module with mutants built in reads the number of the active one from
+    %% this term on every mutated expression. The number never changes during
+    %% a run, so reading it is not an effect.
+    erlang:trace_pattern(
+        {persistent_term, get, 2},
+        [{['$1', '_'], [{'=/=', '$1', metamon_schema_active}], []}],
+        []),
     [erlang:trace_pattern({erlang, F, '_'}, true, []) || F <- ?ERLANG_EFFECTS],
     [erlang:trace_pattern({crypto, F, A}, true, [])
      || code:ensure_loaded(crypto) =:= {module, crypto},
         {F, A} <- crypto:module_info(exports), not lists:member(F, ?PURE_CRYPTO)],
     ok.
+
+%% The copies of a mutation run can hold `metamon_schema_ffi`, which reads the
+%% number of the active mutant from the environment on its first call. That
+%% call is made here, before the tests are watched, so that the read does not
+%% count as an effect of the first test that reaches a mutant.
+read_active_mutant() ->
+    case code:ensure_loaded(metamon_schema_ffi) of
+        {module, Module} -> Module:active();
+        _ -> ok
+    end.
 
 %% An IO server that accepts every write and has nothing to read.
 null_group_leader() ->

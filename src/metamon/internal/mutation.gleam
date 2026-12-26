@@ -13,9 +13,10 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/result
-import gleam/set
+import gleam/set.{type Set}
 import gleam/string
 import metamon/internal/mutant.{type Mutant}
+import metamon/internal/schema
 import metamon/internal/test_map.{type Deciding, type TestCase, type TestMap}
 import simplifile
 
@@ -450,15 +451,29 @@ fn run(
   // Copies left behind by an interrupted run.
   use _ <- result.try(delete_if_present(work_root))
   use projects <- result.try(copy_projects(workers))
-  use clean <- result.try(measure_unmutated(projects, timeout_command))
+  let numbered = numbered(mutants)
+  use #(built, clean) <- result.try(prepare(
+    projects,
+    numbered,
+    sources,
+    timeout_command,
+  ))
+  io.println(built_line(set.size(built), list.length(mutants)))
   let timeout = mutant_timeout(clean)
   let mapping = case mutants {
     [] -> None
     _ -> map_tests(projects, timeout_command, timeout)
   }
   let runner =
-    Runner(timeout_command:, clean:, timeout:, mapping:, dots: progress_start())
-  let ran = run_mutants(projects, mutants, sources, runner)
+    Runner(
+      timeout_command:,
+      clean:,
+      timeout:,
+      mapping:,
+      built:,
+      dots: progress_start(),
+    )
+  let ran = run_mutants(projects, numbered, sources, runner)
   // The row of marks is closed before anything else is printed, an error
   // included.
   case runner.dots {
@@ -483,7 +498,7 @@ fn run(
 /// returns the rows of them all, sorted, and what decided each.
 fn run_mutants(
   projects: List(String),
-  mutants: List(Mutant),
+  mutants: List(#(Int, Mutant)),
   sources: Dict(String, String),
   runner: Runner,
 ) -> Result(#(List(Row), List(Evidence)), MutationError) {
@@ -491,8 +506,12 @@ fn run_mutants(
   list.index_map(projects, fn(project, worker) { #(worker, project) })
   |> parallel_map(fn(pair) {
     let #(worker, project) = pair
-    share(mutants, of: workers, for: worker)
-    |> list.try_map(run_mutant(project, _, sources, runner))
+    run_share(
+      project,
+      share(mutants, of: workers, for: worker),
+      sources,
+      runner,
+    )
   })
   |> result.all
   |> result.map(fn(ran) {
@@ -501,15 +520,45 @@ fn run_mutants(
   })
 }
 
+/// Runs the mutants of one worker in its copy: first those built into the
+/// copy, which need no compiling, then the others, one module change at a
+/// time, in the sources without the built-in mutants.
+fn run_share(
+  project: String,
+  mutants: List(#(Int, Mutant)),
+  sources: Dict(String, String),
+  runner: Runner,
+) -> Result(List(#(Row, Evidence)), MutationError) {
+  let #(together, alone) =
+    list.partition(mutants, fn(pair) { set.contains(runner.built, pair.0) })
+  use first <- result.try(
+    list.try_map(together, fn(pair) {
+      Ok(run_built_in(project, pair.0, pair.1, runner))
+    }),
+  )
+  use _ <- result.try(case set.is_empty(runner.built), alone {
+    True, _ | _, [] -> Ok(Nil)
+    False, _ -> write_sources(project, sources)
+  })
+  use second <- result.map(
+    list.try_map(alone, fn(pair) {
+      run_mutant(project, pair.1, sources, runner)
+    }),
+  )
+  list.append(first, second)
+}
+
 /// What every mutant of a run shares: the timeout command, the milliseconds
 /// the whole suite took without a mutant and the seconds it may take with
-/// one, the tests each line runs, and whether the progress is drawn as dots.
+/// one, the tests each line runs, the numbers of the mutants built into the
+/// copies, and whether the progress is drawn as dots.
 type Runner {
   Runner(
     timeout_command: String,
     clean: Int,
     timeout: Int,
     mapping: Option(Mapping),
+    built: Set(Int),
     dots: Bool,
   )
 }
@@ -659,7 +708,7 @@ fn check_narrow(
     },
   )
   let open = test_map.open_tests(mapping.map)
-  case run_tests(project, mapping, open, timeout_command, timeout) {
+  case run_tests(project, mapping, open, #(timeout_command, timeout), []) {
     Ok(#(0, _)) -> Ok(Nil)
     _ -> Error(OpenTestsFail)
   }
@@ -831,6 +880,151 @@ fn map_share(
   |> result.replace_error(NotReadable(map_path))
 }
 
+// Building the mutants in ----------------------------------------------------
+
+/// The line that says how many mutants one build of a copy holds.
+pub fn built_line(built: Int, mutants: Int) -> String {
+  "compiled "
+  <> int.to_string(built)
+  <> " of "
+  <> int.to_string(mutants)
+  <> " mutants together and "
+  <> int.to_string(mutants - built)
+  <> " one at a time"
+}
+
+/// Builds as many mutants as possible into every copy and runs the tests
+/// once with none of them active. Returns the numbers of the mutants built
+/// in and the milliseconds the tests took. When the tests fail with the
+/// mutants built in, the copies get their sources back and no mutant is
+/// built in, so the run goes on as it would without this step.
+fn prepare(
+  projects: List(String),
+  mutants: List(#(Int, Mutant)),
+  sources: Dict(String, String),
+  timeout_command: String,
+) -> Result(#(Set(Int), Int), MutationError) {
+  use built <- result.try(build_in(projects, mutants, sources, timeout_command))
+  let measured = measure_unmutated(projects, timeout_command)
+  case measured, set.is_empty(built) {
+    Ok(clean), _ -> Ok(#(built, clean))
+    Error(error), True -> Error(error)
+    Error(_), False -> {
+      use _ <- result.try(list.try_each(projects, write_sources(_, sources)))
+      use clean <- result.map(measure_unmutated(projects, timeout_command))
+      #(set.new(), clean)
+    }
+  }
+}
+
+/// `mutants`, each with its number. The numbers start at 1, as 0 stands for
+/// no mutant.
+pub fn numbered(mutants: List(a)) -> List(#(Int, a)) {
+  list.index_map(mutants, fn(mutant, index) { #(index + 1, mutant) })
+}
+
+/// Finds the mutants that compile together in the first copy, then writes
+/// the modules that hold them into the other copies and compiles those at
+/// the same time. Returns the numbers of the mutants built in. When a copy
+/// does not compile, every copy gets its sources back and no mutant is built
+/// in.
+fn build_in(
+  projects: List(String),
+  mutants: List(#(Int, Mutant)),
+  sources: Dict(String, String),
+  timeout_command: String,
+) -> Result(Set(Int), MutationError) {
+  case projects, mutants {
+    [first, ..rest], [_, ..] -> {
+      use _ <- result.try(
+        list.try_each(projects, fn(project) {
+          write_file(project <> "/" <> schema.ffi_path, schema.ffi_source)
+        }),
+      )
+      use plan <- result.try(compile_together(
+        first,
+        mutants,
+        sources,
+        timeout_command,
+      ))
+      use <- bool.guard(set.is_empty(plan.built), Ok(plan.built))
+      use compiled <- result.try(compile_copies(
+        rest,
+        plan.sources,
+        timeout_command,
+      ))
+      case compiled {
+        Ok(Nil) -> Ok(plan.built)
+        Error(Nil) ->
+          list.try_each(projects, write_sources(_, sources))
+          |> result.replace(set.new())
+      }
+    }
+    _, _ -> Ok(set.new())
+  }
+}
+
+/// Writes `sources` into each of `projects` and compiles them at the same
+/// time. The inner error says that one of them did not compile.
+fn compile_copies(
+  projects: List(String),
+  sources: Dict(String, String),
+  timeout_command: String,
+) -> Result(Result(Nil, Nil), MutationError) {
+  parallel_map(projects, fn(project) {
+    use _ <- result.map(write_sources(project, sources))
+    case gleam_in(project, "build", timeout_command, schema_timeout, []) {
+      Ok(#(0, _)) -> Ok(Nil)
+      _ -> Error(Nil)
+    }
+  })
+  |> result.all
+  |> result.map(fn(copies) { result.all(copies) |> result.replace(Nil) })
+}
+
+/// Seconds a copy may take to compile with the mutants built in, as long as
+/// the run of the tests without a mutant may take.
+const schema_timeout: Int = 900
+
+/// How often the first copy is compiled again without the mutants that the
+/// compiler named, before every mutant is compiled alone.
+const schema_rounds: Int = 8
+
+/// Compiles `project` with `candidates` built in and returns the plan that
+/// compiled. `schema.settle` leaves out the mutants the compiler names. When
+/// no mutant is built in, the sources are as they were.
+fn compile_together(
+  project: String,
+  candidates: List(#(Int, Mutant)),
+  sources: Dict(String, String),
+  timeout_command: String,
+) -> Result(schema.Plan, MutationError) {
+  use plan <- result.try(
+    schema.settle(candidates, sources, schema_rounds, fn(plan) {
+      use _ <- result.map(write_sources(project, plan.sources))
+      case gleam_in(project, "build", timeout_command, schema_timeout, []) {
+        Ok(#(0, _)) -> schema.Compiled
+        Ok(#(124, _)) | Ok(#(137, _)) | Error(Nil) -> schema.Stopped
+        Ok(#(_, output)) -> schema.Rejected(output)
+      }
+    }),
+  )
+  case set.is_empty(plan.built) {
+    True -> write_sources(project, sources) |> result.replace(plan)
+    False -> Ok(plan)
+  }
+}
+
+/// Writes each module of `sources`, by its path in the project, into the
+/// copy `project`.
+fn write_sources(
+  project: String,
+  sources: Dict(String, String),
+) -> Result(Nil, MutationError) {
+  dict.to_list(sources)
+  |> list.try_each(fn(pair) { write_file(project <> "/" <> pair.0, pair.1) })
+}
+
 /// Runs the tests once without a mutation and returns how many milliseconds
 /// they took.
 fn measure_unmutated(
@@ -841,7 +1035,7 @@ fn measure_unmutated(
     [] -> Ok(0)
     [first, ..] -> {
       let started = monotonic_milliseconds()
-      let #(status, output) = test_in(first, timeout_command, 900)
+      let #(status, output) = test_in(first, timeout_command, 900, [])
       let elapsed = monotonic_milliseconds() - started
       case status {
         Lived -> Ok(elapsed)
@@ -952,11 +1146,33 @@ fn run_mutant(
     Error(Nil) -> Ok(#(CompileError, ByCovering))
     Ok(#(original, mutated)) -> {
       use _ <- result.try(write_file(path, mutated))
-      let decided = mutant_status(project, mutant, runner)
+      let decided = mutant_status(project, mutant, runner, None)
       use _ <- result.map(write_file(path, original))
       decided
     }
   })
+  report(mutant, status, evidence, runner)
+}
+
+/// Runs the tests of a mutant that is built into `project` under `number`.
+/// The copy is compiled already, so only the number changes.
+fn run_built_in(
+  project: String,
+  number: Int,
+  mutant: Mutant,
+  runner: Runner,
+) -> #(Row, Evidence) {
+  let #(status, evidence) = mutant_status(project, mutant, runner, Some(number))
+  report(mutant, status, evidence, runner)
+}
+
+/// Prints the progress of one mutant and makes its row.
+fn report(
+  mutant: Mutant,
+  status: Status,
+  evidence: Evidence,
+  runner: Runner,
+) -> #(Row, Evidence) {
   let row =
     Row(
       file: mutant.file,
@@ -974,15 +1190,23 @@ fn run_mutant(
   #(row, evidence)
 }
 
+/// The status of the mutant that `project` holds: the one written into its
+/// source when `active` is `None`, otherwise the built-in one with that
+/// number, which each test run gets in its environment.
 fn mutant_status(
   project: String,
   mutant: Mutant,
   runner: Runner,
+  active: Option(Int),
 ) -> #(Status, Evidence) {
   let Runner(timeout_command:, clean:, timeout:, mapping:, ..) = runner
+  let environment = case active {
+    Some(number) -> [#(schema.variable, int.to_string(number))]
+    None -> []
+  }
   let whole = fn() {
     retry_while_lived(retries, fn(_) {
-      test_in(project, timeout_command, timeout).0
+      test_in(project, timeout_command, timeout, environment).0
     })
   }
   case mapping {
@@ -1000,21 +1224,29 @@ fn mutant_status(
         started: monotonic_milliseconds(),
         actions: Actions(
           build: fn() {
+            // Every copy was compiled with its built-in mutants.
+            use <- bool.guard(option.is_some(active), Ok(Nil))
             case gleam_in(project, "build", timeout_command, timeout, []) {
               Ok(#(0, _)) -> Ok(Nil)
               Ok(#(124, _)) | Ok(#(137, _)) -> Error(TimedOut)
               _ -> Error(CompileError)
             }
           },
-          run: run_tests(project, mapping, _, timeout_command, timeout),
+          run: run_tests(
+            project,
+            mapping,
+            _,
+            #(timeout_command, timeout),
+            environment,
+          ),
           run_long: fn(test_case) {
             let #(argument, seconds) = test_map.endless_run(test_case)
             run_metamon_tests(
               project,
               mapping,
               [argument],
-              timeout_command,
-              seconds,
+              #(timeout_command, seconds),
+              environment,
             )
           },
           whole:,
@@ -1198,13 +1430,13 @@ pub fn fits_the_suite(elapsed: Int, timeout: Int) -> Bool {
 }
 
 /// Runs `tests` with `metamon_tests:run/0`, for no longer than the whole
-/// suite may take.
+/// suite may take: `limit` holds the timeout command and those seconds.
 fn run_tests(
   project: String,
   mapping: Mapping,
   tests: List(TestCase),
-  timeout_command: String,
-  timeout: Int,
+  limit: #(String, Int),
+  environment: List(#(String, String)),
 ) -> Ran {
   case tests {
     [] -> Ok(#(0, ""))
@@ -1213,28 +1445,30 @@ fn run_tests(
         project,
         mapping,
         test_map.run_arguments(tests),
-        timeout_command,
-        int.min(test_map.run_timeout(tests), timeout),
+        #(limit.0, int.min(test_map.run_timeout(tests), limit.1)),
+        environment,
       )
   }
 }
 
 /// Calls `metamon_tests:run/0` with the package and `arguments` in a fresh
-/// `erl` in `project`.
+/// `erl` in `project`, stopped by the timeout command after the seconds in
+/// `limit`. `environment` is added to the variables of the run.
 fn run_metamon_tests(
   project: String,
   mapping: Mapping,
   arguments: List(String),
-  timeout_command: String,
-  seconds: Int,
+  limit: #(String, Int),
+  environment: List(#(String, String)),
 ) -> Result(#(Int, String), Nil) {
   let arguments =
     list.flatten([
       [mapping.erl, "-noshell", "-pa", ..mapping.paths],
       ["-eval", "metamon_tests:run().", "-extra", mapping.package, ..arguments],
     ])
-  run_limited(timeout_command, seconds, arguments, project, [
+  run_limited(limit.0, limit.1, arguments, project, [
     #("ERL_ZFLAGS", test_flags()),
+    ..environment
   ])
 }
 
@@ -1308,12 +1542,14 @@ fn test_in(
   project: String,
   timeout_command: String,
   timeout: Int,
+  environment: List(#(String, String)),
 ) -> #(Status, String) {
   case gleam_in(project, "build", timeout_command, timeout, []) {
     Ok(#(0, _)) ->
       case
         gleam_in(project, "test", timeout_command, timeout, [
           #("ERL_ZFLAGS", test_flags()),
+          ..environment
         ])
       {
         Ok(#(0, output)) -> #(Lived, output)

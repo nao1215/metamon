@@ -42,3 +42,20 @@ pub fn reads_a_file_test() {
   let assert Ok(text) = simplifile.read("gleam.toml")
   assert string.contains(text, "metamon")
 }
+
+/// What a module with mutants built in does on every mutated expression.
+/// It is not an effect: the number stays the same for a whole run.
+/// The number is whatever a mutation run of this repository made active.
+pub fn reads_the_active_mutant_test() {
+  assert read_term(True) >= 0
+}
+
+pub fn reads_another_term_test() {
+  assert read_term(False) == 0
+}
+
+@external(erlang, "mutation_test_ffi", "read_term")
+fn read_term(of_schema: Bool) -> Int {
+  let _ = of_schema
+  0
+}

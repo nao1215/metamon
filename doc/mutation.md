@@ -14,9 +14,21 @@ Pipes, string concatenation, patterns, strings and bit array options are left al
 
 ## How a mutant runs
 
+`run` first compiles the mutants together. In each copy it rewrites every mutated expression as a call to a small function at the end of the module. That function runs the mutant when its number is the active one and the original code otherwise. No line moves, and one `gleam build` per copy holds every mutant, so a mutant needs no compiler run of its own. A test run gets the number of its mutant in the `METAMON_SCHEMA_ACTIVE` variable. A guard cannot call a function, so a `case` with a mutant in a guard reads the number once and its guards compare with it.
+
+Some mutants are still compiled one at a time, after the others, each with its own `gleam build`:
+
+- a mutant that changes the whole expression of an `assert`, or a `True` or `False` directly inside it, because a failed `assert` reports them
+- outside a guard, an `&&` that is the first operand of another `&&` and an `||` whose first operand is another `||`, because the mutant moves an operand: `a && b && c` with the first operator changed reads as `a || { b && c }`
+- a mutant in a guard that holds a comment, a string and a line break, or more than 12 mutants
+- a mutant on a line that the compiler rejects when the mutants are compiled together
+- the mutants of a module after its first 5000, because the compiler needs about 50 MiB more for every 1000 mutants in one module
+
+When the tests fail with the mutants compiled together, every mutant is compiled alone. The output says how many mutants went each way.
+
 Before the first mutant, `run` runs each test function alone with the lines of every module under `src/` counted, and records which tests reach which line, how long each took, and which tests are open. An open test does more than compute: it draws a random seed, reads a clock or a file, sends a message, starts a process or uses state that other tests share. Every other test gives the same result whenever it runs the same code. The copies of the project share this work, one part each. Then, for each mutant:
 
-1. The copy is compiled with `gleam build`.
+1. A mutant that is compiled alone is written into its module, and the copy is compiled with `gleam build`. The other mutants are in the copy already.
 2. The tests that reach the mutated line run in a fresh `erl`, fastest first, and the run stops at the first test that fails. An open test that fails, here or in the next step, runs once more alone in another fresh `erl`, and the mutant is killed when it fails again. A test that only fails after other tests, or because the copies of the project use the same file outside it at the same time, does not count.
 3. When they pass, the other tests that enter the mutated function and every open test run in another fresh `erl`, in the order of the suite, and then the open tests run two more times. The mutant lives when all of them pass every time. A test left out here never enters the mutated function and only computes, so it passes with the mutant as it does without it.
 
@@ -36,6 +48,7 @@ On a terminal, each mutant prints one mark when it finishes: `.` killed, `L` liv
 
 ```text
 19 mutants in 2 modules
+compiled 19 of 19 mutants together and 0 one at a time
 mapped 1017 tests to the lines they reach in 102s
 ...................
 decided 19 by the tests that reach the mutant, 0 by every test that could notice it, 0 by a test that never ends and 0 by the whole suite
