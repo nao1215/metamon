@@ -286,6 +286,54 @@ pub fn the_first_and_of_a_chain_is_left_as_it_is_test() {
   assert left_out("fn f(a, b, c) { !{ a && b } && c }") == []
 }
 
+/// An `assert` in a block or in an anonymous function reports its operands
+/// like one at the top of a function.
+pub fn an_assert_inside_a_block_is_left_as_it_is_test() {
+  assert left_out("fn f(a, b) { { assert a == b } }") == ["== -> !="]
+  assert left_out("fn f(a, b) { fn() { assert g(a > b, True) } }")
+    == ["True -> False"]
+  assert left_out(
+      "fn f(a, b) { case a { 1 -> { assert a + 1 == b } _ -> Nil } }",
+    )
+    == ["== -> !="]
+  assert left_out("fn f(a, b) { use <- g() assert a == b }") == ["== -> !="]
+}
+
+/// Before Gleam 1.18 a division ran its second operand first, and a call
+/// runs the first one first.
+pub fn a_division_with_a_first_operand_that_runs_code_is_left_as_it_is_test() {
+  assert left_out("fn f(a, b) { g(a) / b }") == ["/ -> *"]
+  assert left_out("fn f(a, b) { g(a) % b }") == ["% -> *"]
+  assert left_out("fn f(a, b) { g(a) * b }") == ["* -> /"]
+  assert left_out("fn f(a, b) { g(a) /. b }") == ["/. -> *."]
+  assert left_out("fn f(a, b) { g(a) *. b }") == ["*. -> /."]
+  assert left_out("fn f(a, b) { { a |> g } / b }") == ["/ -> *"]
+  assert left_out("fn f(a, b) { { g(a) + b } / b }") == ["/ -> *"]
+  assert left_out("fn f(a, b) { { a + g(b) } / b }") == ["/ -> *"]
+  // The second operand may run code, and so may the first one of another
+  // operator.
+  assert left_out("fn f(a, b) { a / g(b) + g(a) - b }") == []
+  assert left_out("fn f(a, b) { { a + b.size - 1 } / -a.0 * 2 % 3 }") == []
+}
+
+pub fn an_operator_without_a_space_on_each_side_is_left_as_it_is_test() {
+  assert left_out("fn f(a, b) { a <=-b }") == ["<= -> <"]
+  assert left_out("fn f(a, b) { a+ b }") == ["+ -> -"]
+  assert left_out("fn f(a, b) { a +b }") == ["+ -> -"]
+  assert left_out("fn f(a, b) { a\n+\tb }") == []
+  // The operators inside are still built in.
+  assert left_out("fn f(a, b) { { a + 1 }*{ b - 1 } }") == ["* -> /"]
+}
+
+pub fn a_module_that_uses_an_added_name_is_left_as_it_is_test() {
+  let source = "fn f(metamon_schema_number, b) { metamon_schema_number + b }"
+  assert schema.embed(source:, mutants: numbered(source)) == Error(Nil)
+  let plan =
+    schema.plan(numbered(source), dict.from_list([#("src/m.gleam", source)]))
+  assert plan == schema.Plan(built: set.new(), sources: plan.sources)
+  assert dict.get(plan.sources, "src/m.gleam") == Ok(source)
+}
+
 pub fn the_whole_expression_of_an_assert_is_left_as_it_is_test() {
   let source =
     "fn f(a, b) {
@@ -329,27 +377,33 @@ fn function_lines(source: String) -> List(#(String, Int)) {
   })
 }
 
-/// Every module of this repository still parses with its mutants built in,
-/// keeps each function on its line and holds every mutant except those in a
-/// guard or at the top of an `assert`. Erlang only, as glance gives byte
-/// offsets there.
+/// Every module of this repository still parses with its mutants built in
+/// and keeps each function on its line. A module that uses an added name is
+/// not built: the module that adds them, and every module that a mutation
+/// run of this repository has built already. Erlang only, as glance gives
+/// byte offsets there.
 pub fn real_modules_keep_their_lines_test() {
   use <- on_erlang
   list.each(modules(), fn(file) {
     let assert Ok(source) = simplifile.read(file)
-    let embedded = embedded(source)
-    // A mutation run of this repository runs this test on modules that hold
-    // the added functions already.
-    let own = fn(source) {
-      list.filter(function_lines(source), fn(function) {
-        !string.starts_with(function.0, "metamon_schema_")
-      })
+    case schema.embed(source:, mutants: numbered(source)) {
+      Error(Nil) -> {
+        assert string.contains(source, "metamon_schema_")
+      }
+      Ok(embedded) -> keeps_its_lines(source, embedded)
     }
-    assert own(embedded.source) == own(source)
-    let found = list.length(numbered(source))
-    assert list.length(embedded.offsets) <= found
-    assert list.unique(embedded.offsets) == embedded.offsets
   })
+}
+
+fn keeps_its_lines(source: String, embedded: schema.Embedded) -> Nil {
+  let own =
+    list.filter(function_lines(embedded.source), fn(function) {
+      !string.starts_with(function.0, "metamon_schema_")
+    })
+  assert own == function_lines(source)
+  let found = list.length(numbered(source))
+  assert list.length(embedded.offsets) <= found
+  assert list.unique(embedded.offsets) == embedded.offsets
 }
 
 // The same behaviour ----------------------------------------------------------
@@ -428,11 +482,12 @@ pub fn a_built_in_mutant_acts_like_the_mutant_applied_alone_test() {
   let assert [first, ..] = numbers
   assert erl(["one", first], [#(schema.variable, first)]) == Ok(#(0, ""))
   // The mutants of the fixture that are not built in: an `&&` and an `||`
-  // whose mutant moves an operand, and the expression, a literal argument and
-  // the expression again of the three `assert`s.
+  // whose mutant moves an operand, a multiplication whose first operand is
+  // a call, and the expression, a literal argument and the expression again
+  // of the three `assert`s.
   assert list.filter(mutants, fn(pair) { !list.contains(built, pair) })
     |> list.map(fn(pair) { { pair.1 }.mutator })
-    == ["&& -> ||", "|| -> &&", "<= -> <", "True -> False", "drop !"]
+    == ["&& -> ||", "|| -> &&", "* -> /", "<= -> <", "True -> False", "drop !"]
 }
 
 // Choosing the mutants --------------------------------------------------------

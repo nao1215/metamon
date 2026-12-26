@@ -14,17 +14,22 @@ Pipes, string concatenation, patterns, strings and bit array options are left al
 
 ## How a mutant runs
 
-`run` first compiles the mutants together. In each copy it rewrites every mutated expression as a call to a small function at the end of the module. That function runs the mutant when its number is the active one and the original code otherwise. No line moves, and one `gleam build` per copy holds every mutant, so a mutant needs no compiler run of its own. A test run gets the number of its mutant in the `METAMON_SCHEMA_ACTIVE` variable. A guard cannot call a function, so a `case` with a mutant in a guard reads the number once and its guards compare with it.
+`run` first compiles the mutants together. In each copy it rewrites every mutated expression as a call to a small function at the end of the module. That function runs the mutant when its number is the active one and the original code otherwise. Every expression stays on its line, except that a guard over several lines is written on its first line, and one `gleam build` per copy holds every mutant, so a mutant needs no compiler run of its own. A test run gets the number of its mutant in the `METAMON_SCHEMA_ACTIVE` variable. A guard cannot call a function, so a `case` with a mutant in a guard reads the number once and its guards compare with it.
 
 Some mutants are still compiled one at a time, after the others, each with its own `gleam build`:
 
 - a mutant that changes the whole expression of an `assert`, or a `True` or `False` directly inside it, because a failed `assert` reports them
 - outside a guard, an `&&` that is the first operand of another `&&` and an `||` whose first operand is another `||`, because the mutant moves an operand: `a && b && c` with the first operator changed reads as `a || { b && c }`
 - a mutant in a guard that holds a comment, a string and a line break, or more than 12 mutants
+- a division, a remainder or a multiplication whose first operand runs code, such as `f(a) / b`, because before Gleam 1.18 a division ran its second operand first
+- an operator without a space on each side
+- every mutant of a module that uses a name starting with `metamon_schema_`
 - a mutant on a line that the compiler rejects when the mutants are compiled together
 - the mutants of a module after its first 5000, because the compiler needs about 50 MiB more for every 1000 mutants in one module
 
-When the tests fail with the mutants compiled together, every mutant is compiled alone. The output says how many mutants went each way.
+When the tests fail with the mutants compiled together, or the project has an Erlang module named `metamon_schema_ffi`, every mutant is compiled alone. The output says how many mutants were compiled together and how many are left to compile one at a time.
+
+A test that reads the modules under `src/` as text reads them with the mutants compiled together, and sees the added functions.
 
 Before the first mutant, `run` runs each test function alone with the lines of every module under `src/` counted, and records which tests reach which line, how long each took, and which tests are open. An open test does more than compute: it draws a random seed, reads a clock or a file, sends a message, starts a process or uses state that other tests share. Every other test gives the same result whenever it runs the same code. The copies of the project share this work, one part each. Then, for each mutant:
 
@@ -48,7 +53,7 @@ On a terminal, each mutant prints one mark when it finishes: `.` killed, `L` liv
 
 ```text
 19 mutants in 2 modules
-compiled 19 of 19 mutants together and 0 one at a time
+compiled 19 of 19 mutants together, 0 left to compile one at a time
 mapped 1017 tests to the lines they reach in 102s
 ...................
 decided 19 by the tests that reach the mutant, 0 by every test that could notice it, 0 by a test that never ends and 0 by the whole suite

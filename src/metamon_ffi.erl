@@ -210,6 +210,9 @@ run_inheriting(Executable, Arguments) ->
             Port = open_port(
                 {spawn_executable, Path},
                 [{args, [unicode:characters_to_list(A) || A <- Arguments]},
+                 %% No mutant is active in a build or in a coverage run,
+                 %% whatever the process that started this one had set.
+                 {env, [{"METAMON_SCHEMA_ACTIVE", "0"}]},
                  exit_status, nouse_stdio, hide]
             ),
             receive {Port, {exit_status, Status}} -> {ok, Status} end

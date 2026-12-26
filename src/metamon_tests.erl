@@ -153,6 +153,9 @@ run() ->
     Tests = try
         [Package | Specs] = init:get_plain_arguments(),
         {ok, _} = application:ensure_all_started(list_to_atom(Package)),
+        %% Before the first test, so that a test that changes the
+        %% environment does not change the mutant.
+        read_active_mutant(),
         [parse_spec(Spec) || Spec <- Specs]
     catch
         Class:Reason:Stacktrace ->
