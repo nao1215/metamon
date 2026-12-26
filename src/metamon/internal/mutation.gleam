@@ -1877,11 +1877,18 @@ fn score(summary: Summary) -> String {
 }
 
 /// `part` of `whole` to a tenth of a percent, and 100.0% when `whole` is 0.
+/// Only the whole is 100.0% and only none of it is 0.0%: 1999 of 2000 is
+/// 99.9%, so a score never hides the one mutant that lives.
 fn percent(part: Int, of whole: Int) -> String {
   case whole {
     0 -> "100.0%"
     _ -> {
-      let tenths = { part * 1000 + whole / 2 } / whole
+      let rounded = { part * 1000 + whole / 2 } / whole
+      let tenths = case rounded {
+        1000 if part < whole -> 999
+        0 if part > 0 -> 1
+        _ -> rounded
+      }
       int.to_string(tenths / 10) <> "." <> int.to_string(tenths % 10) <> "%"
     }
   }
