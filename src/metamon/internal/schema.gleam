@@ -46,6 +46,18 @@ active() ->
     end.
 "
 
+/// `environment` with `variable` set to 0, no active mutant, unless it sets
+/// the variable itself. A run must not take the number from the process
+/// that starts it, which can be a test of a mutation run.
+pub fn with_number(
+  environment: List(#(String, String)),
+) -> List(#(String, String)) {
+  case list.key_find(environment, variable) {
+    Ok(_) -> environment
+    Error(Nil) -> [#(variable, "0"), ..environment]
+  }
+}
+
 const prefix: String = "metamon_schema_"
 
 /// A module with mutants built in, and the byte offsets, in the original
