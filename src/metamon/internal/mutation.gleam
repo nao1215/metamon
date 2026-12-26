@@ -329,6 +329,19 @@ fn describe_merge_error(error: MergeError) -> String {
 
 /// The modules to mutate, sorted: `files` when any are given, otherwise
 /// every Gleam module in `all`, never one in `exclude`.
+/// `path` as `files_in` spells it: without `./` at its start and without a
+/// repeated `/`, so that one module given twice is one module.
+fn plain_path(path: String) -> String {
+  case path {
+    "./" <> rest -> plain_path(rest)
+    _ ->
+      case string.contains(path, "//") {
+        True -> plain_path(string.replace(path, "//", "/"))
+        False -> path
+      }
+  }
+}
+
 pub fn select_modules(
   all all: List(String),
   exclude exclude: List(String),
@@ -336,8 +349,9 @@ pub fn select_modules(
 ) -> List(String) {
   let candidates = case files {
     [] -> list.filter(all, string.ends_with(_, ".gleam"))
-    _ -> files
+    _ -> list.map(files, plain_path)
   }
+  let exclude = list.map(exclude, plain_path)
   candidates
   |> list.filter(fn(file) { !list.contains(exclude, file) })
   |> list.unique
@@ -522,7 +536,8 @@ fn run_mutants(
 
 /// Runs the mutants of one worker in its copy: first those built into the
 /// copy, which need no compiling, then the others, one module change at a
-/// time, in the sources without the built-in mutants.
+/// time, in the sources without the built-in mutants and without the added
+/// Erlang module.
 fn run_share(
   project: String,
   mutants: List(#(Int, Mutant)),
@@ -538,7 +553,9 @@ fn run_share(
   )
   use _ <- result.try(case set.is_empty(runner.built), alone {
     True, _ | _, [] -> Ok(Nil)
-    False, _ -> write_sources(project, sources)
+    False, _ ->
+      write_sources(project, sources)
+      |> result.try(fn(_) { remove_schema_module([project]) })
   })
   use second <- result.map(
     list.try_map(alone, fn(pair) {
@@ -901,16 +918,17 @@ pub fn built_line(built: Int, mutants: Int) -> String {
   <> int.to_string(built)
   <> " of "
   <> int.to_string(mutants)
-  <> " mutants together and "
+  <> " mutants together, "
   <> int.to_string(mutants - built)
-  <> " one at a time"
+  <> " left to compile one at a time"
 }
 
 /// Builds as many mutants as possible into every copy and runs the tests
 /// once with none of them active. Returns the numbers of the mutants built
 /// in and the milliseconds the tests took. When the tests fail with the
-/// mutants built in, the copies get their sources back and no mutant is
-/// built in, so the run goes on as it would without this step.
+/// mutants built in, the copies get their sources back, lose the added
+/// Erlang module and no mutant is built in. Their `build` directories keep
+/// what the compiler wrote, which the next `gleam build` replaces.
 fn prepare(
   projects: List(String),
   mutants: List(#(Int, Mutant)),
@@ -924,6 +942,7 @@ fn prepare(
     Error(error), True -> Error(error)
     Error(_), False -> {
       use _ <- result.try(list.try_each(projects, write_sources(_, sources)))
+      use _ <- result.try(remove_schema_module(projects))
       use clean <- result.map(measure_unmutated(projects, timeout_command))
       #(set.new(), clean)
     }
@@ -949,32 +968,84 @@ fn build_in(
 ) -> Result(Set(Int), MutationError) {
   case projects, mutants {
     [first, ..rest], [_, ..] -> {
-      use _ <- result.try(
-        list.try_each(projects, fn(project) {
-          write_file(project <> "/" <> schema.ffi_path, schema.ffi_source)
-        }),
-      )
-      use plan <- result.try(compile_together(
+      use taken <- result.try(has_schema_module(first))
+      use <- bool.guard(taken, Ok(set.new()))
+      use built <- result.try(build_in_copies(
         first,
+        rest,
         mutants,
         sources,
         timeout_command,
       ))
-      use <- bool.guard(set.is_empty(plan.built), Ok(plan.built))
-      use compiled <- result.try(compile_copies(
-        rest,
-        plan.sources,
-        timeout_command,
-      ))
-      case compiled {
-        Ok(Nil) -> Ok(plan.built)
-        Error(Nil) ->
-          list.try_each(projects, write_sources(_, sources))
-          |> result.replace(set.new())
+      case set.is_empty(built) {
+        True -> remove_schema_module(projects) |> result.replace(built)
+        False -> Ok(built)
       }
     }
     _, _ -> Ok(set.new())
   }
+}
+
+fn build_in_copies(
+  first: String,
+  rest: List(String),
+  mutants: List(#(Int, Mutant)),
+  sources: Dict(String, String),
+  timeout_command: String,
+) -> Result(Set(Int), MutationError) {
+  let projects = [first, ..rest]
+  use _ <- result.try(
+    list.try_each(projects, fn(project) {
+      write_file(project <> "/" <> schema.ffi_path, schema.ffi_source)
+    }),
+  )
+  use plan <- result.try(compile_together(
+    first,
+    mutants,
+    sources,
+    timeout_command,
+  ))
+  use <- bool.guard(set.is_empty(plan.built), Ok(plan.built))
+  use compiled <- result.try(compile_copies(rest, plan.sources, timeout_command))
+  case compiled {
+    Ok(Nil) -> Ok(plan.built)
+    Error(Nil) ->
+      list.try_each(projects, write_sources(_, sources))
+      |> result.replace(set.new())
+  }
+}
+
+/// Whether the project has an Erlang module with the name of the one that
+/// `run` adds. Erlang modules share one namespace, so the mutants of such a
+/// project are compiled one at a time.
+fn has_schema_module(project: String) -> Result(Bool, MutationError) {
+  list.try_map(["src", "test"], fn(directory) {
+    case simplifile.get_files(project <> "/" <> directory) {
+      Ok(files) -> Ok(files)
+      Error(simplifile.Enoent) -> Ok([])
+      Error(reason) -> Error(FailedToReadFile(directory, reason))
+    }
+  })
+  |> result.map(fn(files) { names_schema_module(list.flatten(files)) })
+}
+
+/// Whether one of `files` is the Erlang module that `run` adds.
+pub fn names_schema_module(files: List(String)) -> Bool {
+  let name = filepath_base(schema.ffi_path)
+  list.any(files, fn(file) { filepath_base(file) == name })
+}
+
+/// The part of `path` after its last `/`.
+fn filepath_base(path: String) -> String {
+  string.split(path, "/") |> list.last |> result.unwrap(path)
+}
+
+/// Takes the added Erlang module out of every copy, for a run that compiles
+/// every mutant alone.
+fn remove_schema_module(projects: List(String)) -> Result(Nil, MutationError) {
+  list.try_each(projects, fn(project) {
+    delete_if_present(project <> "/" <> schema.ffi_path)
+  })
 }
 
 /// Writes `sources` into each of `projects` and compiles them at the same

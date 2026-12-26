@@ -1014,6 +1014,31 @@ pub fn a_merge_error_says_which_files_do_not_fit_test() {
     == "cannot merge the results: every part from 1 to 3 must appear once"
 }
 
+/// A module given twice, in two spellings, is mutated once.
+pub fn a_module_given_in_two_spellings_is_one_module_test() {
+  assert mutation.select_modules(all: [], exclude: [], files: [
+      "src/m.gleam", "./src/m.gleam", "src//m.gleam", "././src/n.gleam",
+    ])
+    == ["src/m.gleam", "src/n.gleam"]
+  assert mutation.select_modules(
+      all: ["src/m.gleam", "src/n.gleam"],
+      exclude: ["./src/m.gleam"],
+      files: [],
+    )
+    == ["src/n.gleam"]
+}
+
+pub fn a_project_with_the_added_erlang_module_is_noticed_test() {
+  assert mutation.names_schema_module([
+    "w0/src/a.gleam", "w0/src/native/metamon_schema_ffi.erl",
+  ])
+  assert mutation.names_schema_module(["metamon_schema_ffi.erl"])
+  assert !mutation.names_schema_module([
+    "w0/src/a.gleam", "w0/src/metamon_schema_ffi.gleam",
+    "w0/src/other_metamon_schema_ffi.erl",
+  ])
+}
+
 pub fn mutants_are_numbered_from_one_test() {
   assert mutation.numbered(["a", "b", "c"]) == [#(1, "a"), #(2, "b"), #(3, "c")]
   assert mutation.numbered([]) == []
@@ -1021,9 +1046,9 @@ pub fn mutants_are_numbered_from_one_test() {
 
 pub fn the_built_line_counts_both_ways_test() {
   assert mutation.built_line(195, 209)
-    == "compiled 195 of 209 mutants together and 14 one at a time"
+    == "compiled 195 of 209 mutants together, 14 left to compile one at a time"
   assert mutation.built_line(0, 3)
-    == "compiled 0 of 3 mutants together and 3 one at a time"
+    == "compiled 0 of 3 mutants together, 3 left to compile one at a time"
 }
 
 pub fn the_map_line_gives_whole_seconds_test() {

@@ -1,8 +1,10 @@
 //// Builds the mutants of a module into its source, so that one compiled copy
 //// of a project holds them all. Each mutated expression becomes a call to a
 //// function added at the end of the module, which runs the mutant whose
-//// number is active and the original code otherwise. No line moves, so the
-//// lines of the compiled module are those of the original.
+//// number is active and the original code otherwise. Every expression stays
+//// on its line, so the lines of the compiled module are those of the
+//// original. The one exception is a guard over several lines, which is
+//// written on its first line.
 ////
 //// This text is only ever written into the copies of a project that a
 //// mutation run makes. Nothing here runs in a package that uses metamon.
@@ -101,6 +103,9 @@ pub fn embed(
   source source: String,
   mutants mutants: List(#(Int, Mutant)),
 ) -> Result(Embedded, Nil) {
+  // A module that uses a name with the prefix of the added ones could clash
+  // with them.
+  use <- bool.guard(string.contains(source, prefix), Error(Nil))
   use parsed <- result.try(glance.module(source) |> result.replace_error(Nil))
   let bytes = bit_array.from_string(source)
   let context =
@@ -127,16 +132,23 @@ fn statement_patches(
   statement: glance.Statement,
   context: Context,
 ) -> List(Patch) {
+  statement_operands(statement)
+  |> list.flat_map(fn(operand) { patches(operand.0, context, operand.1) })
+}
+
+/// The expressions of a statement that can hold a built-in mutant. A failed
+/// `assert` reports its operands or arguments and says which of them are
+/// literals, so its expression and a literal directly inside it stay as
+/// they are.
+fn statement_operands(
+  statement: glance.Statement,
+) -> List(#(glance.Expression, Place)) {
   let expression = mutant.statement_expression(statement)
   case statement {
-    // A failed `assert` reports its operands or arguments and says which of
-    // them are literals, so the expression and a literal directly inside it
-    // stay as they are.
     glance.Assert(..) ->
       operands(expression)
       |> list.filter(fn(operand) { !is_literal(operand.0) })
-      |> list.flat_map(fn(operand) { patches(operand.0, context, operand.1) })
-    _ -> patches(expression, context, Elsewhere)
+    _ -> [#(expression, Elsewhere)]
   }
 }
 
@@ -175,6 +187,8 @@ fn operands(
       #(left, FirstOfAnd),
       #(right, Elsewhere),
     ]
+    glance.Block(statements:, ..) | glance.Fn(body: statements, ..) ->
+      list.flat_map(statements, statement_operands)
     _ ->
       mutant.parts(expression)
       |> list.filter(fn(part) { !part.guard })
@@ -195,6 +209,46 @@ fn regroups(
     glance.And, _, FirstOfAnd -> True
     glance.Or, glance.BinaryOperator(name: glance.Or, ..), _ -> True
     _, _, _ -> False
+  }
+}
+
+/// Whether the mutant of this operator can change the order in which the
+/// operands run. Before Gleam 1.18 a division or a remainder ran its second
+/// operand first and, when that was zero, never ran the first one. A call
+/// runs the first operand first, so a division, a remainder and a
+/// multiplication, whose mutant is a division, are built in only when the
+/// first operand does nothing but give a value.
+fn reorders(operator: glance.BinaryOperator, left: glance.Expression) -> Bool {
+  case operator {
+    glance.MultInt
+    | glance.DivInt
+    | glance.RemainderInt
+    | glance.MultFloat
+    | glance.DivFloat -> !inert(left)
+    _ -> False
+  }
+}
+
+/// Whether running `expression` cannot fail, end the process or be noticed
+/// in another way than by its value: a variable, a number or a string, a
+/// field of such a value, or arithmetic and comparisons of such values.
+fn inert(expression: glance.Expression) -> Bool {
+  case expression {
+    glance.Variable(..)
+    | glance.Int(..)
+    | glance.Float(..)
+    | glance.String(..) -> True
+    glance.FieldAccess(container: inner, ..)
+    | glance.TupleIndex(tuple: inner, ..)
+    | glance.NegateInt(value: inner, ..)
+    | glance.NegateBool(value: inner, ..) -> inert(inner)
+    glance.Block(statements: [glance.Expression(inner)], ..) -> inert(inner)
+    glance.BinaryOperator(name:, left:, right:, ..) ->
+      case name {
+        glance.Pipe | glance.Concatenate -> False
+        _ -> inert(left) && inert(right)
+      }
+    _ -> False
   }
 }
 
@@ -230,7 +284,7 @@ fn own_patch(
       )
     }
     glance.BinaryOperator(name:, left:, right:, ..) ->
-      case regroups(name, left, place) {
+      case regroups(name, left, place) || reorders(name, left) {
         True -> Error(Nil)
         False -> operator_patch(name, left, right, context)
       }
@@ -357,6 +411,16 @@ fn operator_patch(
     context.source,
   ))
   use number <- result.try(number_at(context, site.offset))
+  // Without a space on each side the replacement could join a neighbour
+  // into another token, as in `a <=-b`.
+  let spaced = fn(at) {
+    case slice(context.source, at, at + 1) {
+      Ok(" ") | Ok("\n") | Ok("\t") | Ok("\r") -> Ok(Nil)
+      _ -> Error(Nil)
+    }
+  }
+  use _ <- result.try(spaced(site.offset - 1))
+  use _ <- result.try(spaced(site.offset + string.byte_size(site.text)))
   let start = mutant.location(left).start
   let end = mutant.location(right).end
   // The text between an operand and the operator can hold a comment, and its
