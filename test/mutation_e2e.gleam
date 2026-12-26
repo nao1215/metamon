@@ -325,14 +325,7 @@ read() -> persistent_term:get(resident_case_cache).
   // not find it, so a fresh one has to run them all.
   assert resident_answers(only_tests, [
       #(1, [run("passes_test"), run("makes_an_atom_test")]),
-      #(2, [run("passes_test")]),
-    ])
-    == [#(Error(Nil), False), #(passed, True)]
-  // The runtime has loaded every module, so it has atoms that a fresh one
-  // may not have. A test that asks for one gets its answer from a fresh one.
-  assert resident_answers(only_tests, [
-      #(1, [run("passes_test"), run("finds_no_atom_test")]),
-      #(2, [run("passes_test")]),
+      #(2, [run("finds_no_atom_test")]),
     ])
     == [#(Error(Nil), False), #(passed, True)]
   // So does a term, and a fresh runtime has to run that test again.

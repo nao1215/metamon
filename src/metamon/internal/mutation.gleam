@@ -467,7 +467,14 @@ fn run(
   files: List(String),
   shard: Shard,
 ) -> Result(Int, MutationError) {
-  use ran <- result.try(run_all(workers, exclude, files, shard, Resident, False))
+  use ran <- result.try(run_all(
+    workers,
+    exclude,
+    files,
+    shard,
+    Resident,
+    Forgotten,
+  ))
   let rows = list.map(ran.decisions, fn(decision) { decision.row })
   use _ <- result.map(
     write_results(Results(files: ran.files, excluded: exclude, shard:, rows:)),
@@ -501,6 +508,13 @@ pub type Decision {
 /// it or an empty string, and which runtime ran them.
 pub type TestRun {
   TestRun(tests: List(String), status: Int, stopped: String, place: Place)
+}
+
+/// Whether a run keeps its runs of tests. They take memory for every mutant,
+/// and only a comparison of the two ways reads them.
+pub type Runs {
+  Noted
+  Forgotten
 }
 
 /// The runtime that ran the tests of one run.
@@ -541,7 +555,7 @@ pub fn run_traced(
   shard shard: Shard,
   way way: Way,
 ) -> Result(List(Decision), MutationError) {
-  run_all(workers, exclude, files, shard, way, True)
+  run_all(workers, exclude, files, shard, way, Noted)
   |> result.map(fn(ran) { ran.decisions })
 }
 
@@ -551,7 +565,7 @@ fn run_all(
   files: List(String),
   shard: Shard,
   way: Way,
-  traced: Bool,
+  traced: Runs,
 ) -> Result(Outcome, MutationError) {
   use #(files, sources, mutants) <- result.try(mutants_to_run(
     exclude,
@@ -657,7 +671,7 @@ type Runner {
     built: Set(Int),
     dots: Bool,
     way: Way,
-    traced: Bool,
+    traced: Runs,
   )
 }
 
@@ -1463,7 +1477,7 @@ fn run_noted(
   mapping: Mapping,
   tests: List(TestCase),
   limit: #(String, Int),
-  active: #(Option(Int), Way, Bool),
+  active: #(Option(Int), Way, Runs),
 ) -> Ran {
   let #(number, way, traced) = active
   let fresh = fn(environment) {
@@ -1498,12 +1512,12 @@ const compared_key: String = "metamon_mutation_compared"
 
 /// One run of `tests` as `Decision` holds it, or nothing unless `traced`.
 pub fn noted(
-  traced: Bool,
+  traced: Runs,
   tests: List(TestCase),
   ran: Result(#(Int, String), Nil),
   place: Place,
 ) -> List(TestRun) {
-  use <- bool.guard(!traced, [])
+  use <- bool.guard(traced == Forgotten, [])
   let #(status, output) = result.unwrap(ran, #(-1, ""))
   let stopped =
     failed_test(output, tests)
