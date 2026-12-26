@@ -7,6 +7,7 @@
 import gleam/int
 import gleam/io
 import gleam/list
+import gleam/string
 import metamon/internal/mutation.{
   Baseline, Coverage, DocCheck, Gate, Killed, ListMutants, Lived, Merge, Part,
   Run, Whole,
@@ -207,7 +208,13 @@ fn join_parts() -> Nil {
 /// Gleam before 1.19 gives no lines to count, and the command says so.
 fn measure_lines() -> Nil {
   case mutation.execute(Coverage(e2e: [])) {
-    Error(mutation.CoverageNeedsNewerGleam(version: _)) -> Nil
+    Error(mutation.CoverageNeedsNewerGleam(version:)) -> {
+      // Only a Gleam before 1.19 may say so.
+      let assert Ok(#("gleam 1", rest)) = string.split_once(version, ".")
+      let assert Ok(#(minor, _)) = string.split_once(rest, ".")
+      let assert Ok(minor) = int.parse(minor)
+      assert minor < 19
+    }
     outcome -> {
       assert outcome == Ok(0)
       let assert Ok(text) = simplifile.read("build/coverage/lcov.info")
