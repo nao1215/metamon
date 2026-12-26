@@ -39,6 +39,10 @@ jobs:
           otp-version: "29"
           gleam-version: "1.x"
       - name: Measure line coverage
+        # The variable adds the run of the mutation commands on a small
+        # project to the tests.
+        env:
+          METAMON_E2E: "1"
         run: gleam run -m metamon/mutation -- coverage
       - uses: k1LoW/octocov-action@a167dc0dee441b7ffc45e1b862ab55ec0d87f278 # v1.5.2
         with:

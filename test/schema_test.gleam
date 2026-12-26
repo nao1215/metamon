@@ -310,6 +310,10 @@ pub fn a_division_with_a_first_operand_that_runs_code_is_left_as_it_is_test() {
   assert left_out("fn f(a, b) { { a |> g } / b }") == ["/ -> *"]
   assert left_out("fn f(a, b) { { g(a) + b } / b }") == ["/ -> *"]
   assert left_out("fn f(a, b) { { a + g(b) } / b }") == ["/ -> *"]
+  // Arithmetic on floats can overflow, which ends the process.
+  assert left_out("fn f(a, b) { { a -. a } /. b }") == ["/. -> *."]
+  assert left_out("fn f(a, b) { { a *. 2.0 } /. b }") == ["/. -> *."]
+  assert left_out("fn f(a, b) { -a.0 /. b *. { a - 1 } }") == ["*. -> /."]
   // The second operand may run code, and so may the first one of another
   // operator.
   assert left_out("fn f(a, b) { a / g(b) + g(a) - b }") == []
@@ -323,6 +327,19 @@ pub fn an_operator_without_a_space_on_each_side_is_left_as_it_is_test() {
   assert left_out("fn f(a, b) { a\n+\tb }") == []
   // The operators inside are still built in.
   assert left_out("fn f(a, b) { { a + 1 }*{ b - 1 } }") == ["* -> /"]
+}
+
+/// A comment may name the added functions.
+pub fn a_comment_with_an_added_name_changes_nothing_test() {
+  let source =
+    "// Not metamon_schema_number.\nfn f(a, b) { a + b } // metamon_schema_"
+  assert left_out(source) == []
+}
+
+/// A guard is written out once for each mutant, so its operators need no
+/// space around them.
+pub fn an_operator_of_a_guard_needs_no_space_test() {
+  assert left_out("fn f(a) { case a { n if n<0 -> 1 _ -> 0 } }") == []
 }
 
 pub fn a_module_that_uses_an_added_name_is_left_as_it_is_test() {

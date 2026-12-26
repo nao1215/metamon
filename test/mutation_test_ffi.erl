@@ -1,5 +1,5 @@
 -module(mutation_test_ffi).
--export([on_erlang/1, home/0, read_term/1, in_directory/2, timed/1]).
+-export([on_erlang/1, home/0, read_term/1, in_directory/2, e2e_wanted/0]).
 
 on_erlang(Run) -> Run().
 
@@ -15,5 +15,5 @@ in_directory(Directory, Run) ->
     ok = file:set_cwd(Directory),
     try Run() after ok = file:set_cwd(Old) end.
 
-%% A test for eunit that may run for five minutes.
-timed(Run) -> {timeout, 300, Run}.
+%% Whether the end-to-end run is asked for.
+e2e_wanted() -> os:getenv("METAMON_E2E") =/= false.
