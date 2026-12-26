@@ -765,8 +765,14 @@ pub fn a_fresh_runtime_runs_what_the_kept_one_cannot_test() {
 /// `run` only needs the rows, so it keeps no run of tests.
 pub fn a_run_keeps_its_runs_of_tests_only_when_asked_test() {
   let tests = [test_case("closed")]
-  assert mutation.noted(False, tests, Ok(#(0, "")), mutation.Kept) == []
-  assert mutation.noted(True, tests, stopped(10, "closed"), mutation.Kept)
+  assert mutation.noted(mutation.Forgotten, tests, Ok(#(0, "")), mutation.Kept)
+    == []
+  assert mutation.noted(
+      mutation.Noted,
+      tests,
+      stopped(10, "closed"),
+      mutation.Kept,
+    )
     == [
       mutation.TestRun(
         tests: test_map.run_arguments(tests),

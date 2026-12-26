@@ -476,13 +476,9 @@ effect(_, _) -> none.
                       block_encrypt, block_decrypt]).
 
 %% The built-in functions of `erlang` that read a clock, a name, a port or
-%% another process, or that give a new value on every call. Whether an atom
-%% exists or a module is loaded depends on the modules loaded so far, and a
-%% run that watches the tests loads them all first.
--define(ERLANG_EFFECTS, [binary_to_existing_atom, cancel_timer, date,
-                         function_exported, halt, list_to_existing_atom,
-                         list_to_pid, list_to_ref, loaded, localtime,
-                         memory, module_loaded, monotonic_time, now, open_port, ports,
+%% another process, or that give a new value on every call.
+-define(ERLANG_EFFECTS, [cancel_timer, date, halt, list_to_pid, list_to_ref, localtime,
+                         memory, monotonic_time, now, open_port, ports,
                          process_info, processes, read_timer, register,
                          registered, send_after, start_timer, statistics,
                          system_flag, system_time, time, time_offset,
