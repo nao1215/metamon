@@ -328,32 +328,47 @@ fn describe_merge_error(error: MergeError) -> String {
 
 // Choosing modules -----------------------------------------------------------
 
-/// `path` as `files_in` spells it: without a `.` or an empty part between
-/// its `/`, so that one module given twice is one module. A path from the
-/// root of the file system keeps its first `/`.
-fn plain_path(path: String) -> String {
+/// `path` as `files_in` spells it: without a `.`, a `..` or an empty part
+/// between its `/`, and from `root`, the directory of the project, when it
+/// is given from the root of the file system. One module given twice is
+/// then one module, and the copies of the project hold it at the same
+/// path. A path outside `root` stays as it is.
+fn plain_path(path: String, root: String) -> String {
   let parts =
     string.split(path, "/")
-    |> list.filter(fn(part) { part != "." && part != "" })
+    |> list.fold([], fn(parts, part) {
+      case part, parts {
+        ".", _ | "", _ -> parts
+        "..", [above, ..rest] if above != ".." -> rest
+        _, _ -> [part, ..parts]
+      }
+    })
+    |> list.reverse
     |> string.join("/")
   case path {
-    "/" <> _ -> "/" <> parts
+    "/" <> _ ->
+      case root != "" && string.starts_with("/" <> parts, root <> "/") {
+        True -> string.drop_start("/" <> parts, string.length(root) + 1)
+        False -> "/" <> parts
+      }
     _ -> parts
   }
 }
 
 /// The modules to mutate, sorted: `files` when any are given, otherwise
-/// every Gleam module in `all`, never one in `exclude`.
+/// every Gleam module in `all`, never one in `exclude`. `root` is the
+/// directory of the project, or empty when it is not known.
 pub fn select_modules(
   all all: List(String),
   exclude exclude: List(String),
   files files: List(String),
+  root root: String,
 ) -> List(String) {
   let candidates = case files {
     [] -> list.filter(all, string.ends_with(_, ".gleam"))
-    _ -> list.map(files, plain_path)
+    _ -> list.map(files, plain_path(_, root))
   }
-  let exclude = list.map(exclude, plain_path)
+  let exclude = list.map(exclude, plain_path(_, root))
   candidates
   |> list.filter(fn(file) { !list.contains(exclude, file) })
   |> list.unique
@@ -378,11 +393,14 @@ fn chosen_files(
   exclude: List(String),
   files: List(String),
 ) -> Result(List(String), MutationError) {
+  // Without the directory of the project a path from the root of the file
+  // system stays as it is, and its module is then not found.
+  let root = simplifile.current_directory() |> result.unwrap("")
   case files {
     [] -> files_in("src")
     _ -> Ok([])
   }
-  |> result.map(select_modules(all: _, exclude:, files:))
+  |> result.map(select_modules(all: _, exclude:, files:, root:))
 }
 
 fn read_sources(
@@ -1953,7 +1971,13 @@ fn gate() -> Result(Int, MutationError) {
 /// exclude.
 pub fn is_full_run(results: Results, all: List(String)) -> Bool {
   results.shard == Whole
-  && results.files == select_modules(all:, exclude: results.excluded, files: [])
+  && results.files
+  == select_modules(
+    all:,
+    exclude: results.excluded,
+    files: [],
+    root: simplifile.current_directory() |> result.unwrap(""),
+  )
 }
 
 fn merge(paths: List(String)) -> Result(Int, MutationError) {

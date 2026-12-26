@@ -654,15 +654,25 @@ fn home() -> String {
 
 pub fn every_module_is_chosen_unless_excluded_test() {
   let all = ["src/b.gleam", "src/a.gleam", "src/a_ffi.erl", "src/c.gleam"]
-  assert mutation.select_modules(all:, exclude: [], files: [])
+  assert mutation.select_modules(all:, exclude: [], files: [], root: "")
     == ["src/a.gleam", "src/b.gleam", "src/c.gleam"]
-  assert mutation.select_modules(all:, exclude: ["src/b.gleam"], files: [])
+  assert mutation.select_modules(
+      all:,
+      exclude: ["src/b.gleam"],
+      files: [],
+      root: "",
+    )
     == ["src/a.gleam", "src/c.gleam"]
-  assert mutation.select_modules(all:, exclude: ["src/b.gleam"], files: [
-      "src/c.gleam",
-      "src/b.gleam",
-      "src/c.gleam",
-    ])
+  assert mutation.select_modules(
+      all:,
+      exclude: ["src/b.gleam"],
+      files: [
+        "src/c.gleam",
+        "src/b.gleam",
+        "src/c.gleam",
+      ],
+      root: "",
+    )
     == ["src/c.gleam"]
 }
 
@@ -1113,20 +1123,47 @@ pub fn a_merge_error_says_which_files_do_not_fit_test() {
 
 /// A module given twice, in two spellings, is mutated once.
 pub fn a_module_given_in_two_spellings_is_one_module_test() {
-  assert mutation.select_modules(all: [], exclude: [], files: [
-      "src/m.gleam", "./src/m.gleam", "src//m.gleam", "././src/n.gleam",
-      ".//src/m.gleam", "src/./m.gleam", "src/a/./b/.//c.gleam",
-    ])
+  assert mutation.select_modules(
+      all: [],
+      exclude: [],
+      files: [
+        "src/m.gleam", "./src/m.gleam", "src//m.gleam", "././src/n.gleam",
+        ".//src/m.gleam", "src/./m.gleam", "src/a/./b/.//c.gleam",
+        "src/../src/m.gleam", "src/a/x/../b/c.gleam",
+      ],
+      root: "",
+    )
     == ["src/a/b/c.gleam", "src/m.gleam", "src/n.gleam"]
   // A path from the root of the file system stays one.
-  assert mutation.select_modules(all: [], exclude: [], files: [
-      "/src/m.gleam", "//src/./m.gleam",
-    ])
+  assert mutation.select_modules(
+      all: [],
+      exclude: [],
+      files: ["/src/m.gleam", "//src/./m.gleam"],
+      root: "",
+    )
     == ["/src/m.gleam"]
+  // One inside the project is the module of the project, which the copies
+  // of the project hold at the same path.
+  assert mutation.select_modules(
+      all: [],
+      exclude: ["/home/me/app/src/n.gleam"],
+      files: [
+        "/home/me/app/src/m.gleam", "/home/me/app/src/n.gleam",
+        "/home/me/app/../app/src/m.gleam", "/home/me/application/src/m.gleam",
+        "../other/src/m.gleam",
+      ],
+      root: "/home/me/app",
+    )
+    == [
+      "../other/src/m.gleam",
+      "/home/me/application/src/m.gleam",
+      "src/m.gleam",
+    ]
   assert mutation.select_modules(
       all: ["src/m.gleam", "src/n.gleam"],
       exclude: ["./src/m.gleam"],
       files: [],
+      root: "",
     )
     == ["src/n.gleam"]
 }
