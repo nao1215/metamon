@@ -10,9 +10,10 @@ import gleam/io
 import gleam/list
 import gleam/string
 import metamon/internal/mutation.{
-  Baseline, Both, Coverage, DocCheck, Gate, Killed, ListMutants, Lived, Merge,
-  Part, Run, TestRun, Whole,
+  type TestRun, Baseline, Both, Coverage, DocCheck, FreshOnly, Gate, Kept,
+  Killed, ListMutants, Lived, Merge, Part, Run, Whole,
 }
+import metamon/internal/schema
 import simplifile
 
 const project: String = "build/mutation-e2e"
@@ -175,6 +176,7 @@ fn statuses() -> List(#(String, mutation.Status)) {
 /// `mutation_e2e_test` when it is asked to.
 pub fn main() -> Nil {
   let exact = mutation.check_gleam_version(gleam_version()) == Ok(Nil)
+  resident_cases()
   write_project(exact)
   in_directory(project, fn() {
     run_and_record(exact)
@@ -222,10 +224,12 @@ fn compare_ways(exact: Bool) -> Nil {
       #(decision.row.function, decision.row.status)
     })
     == expected(exact)
+  let answers = fn(runs: List(TestRun)) {
+    list.map(runs, fn(run) { #(run.tests, run.status, run.stopped) })
+  }
   list.each(decisions, fn(decision) {
-    let answers =
-      list.map(decision.compared, fn(run) { TestRun(..run, resident: False) })
-    assert decision.compared == [] || answers == decision.runs
+    assert decision.compared == []
+      || answers(decision.compared) == answers(decision.runs)
   })
   // With lines that are not those of the source, other tests run for a
   // mutant, so only the answers are compared.
@@ -235,20 +239,124 @@ fn compare_ways(exact: Bool) -> Nil {
   let resident = fn(function) {
     list.filter(decisions, fn(decision) { decision.row.function == function })
     |> list.flat_map(fn(decision) { decision.compared })
-    |> list.map(fn(run) { #(run.status, run.resident) })
+    |> list.map(fn(run) { #(run.status, run.place) })
   }
   // The tests of these functions only compute. The first `&&` of `all` is
   // compiled alone, which leaves nothing to compare.
-  assert resident("is_adult") == [#(10, True)]
-  assert resident("all") == [#(10, True)]
+  assert resident("is_adult") == [#(10, Kept)]
+  assert resident("all") == [#(10, Kept)]
   // With `>=` as `>` the test of `steady` draws a number, which could leave
   // something behind, so the resident runtime ends and a fresh one runs the
   // test again. The runs after it are those of the open test.
-  let assert [#(0, False), ..] = resident("steady")
-  assert list.all(resident("steady"), fn(run) { run == #(0, False) })
-  // These come after `steady`, so another resident runtime answers. It
-  // stops the test that runs past its time and stays.
-  assert resident("count_down") == [#(10, True), #(11, True)]
+  let assert [#(0, FreshOnly), ..] = resident("steady")
+  assert list.all(resident("steady"), fn(run) { run == #(0, FreshOnly) })
+  // These come after `steady`, so another resident runtime answers for the
+  // test that fails. The test that runs past its time could end in time in
+  // a fresh runtime, which is a little faster, so a fresh one runs it.
+  assert resident("count_down") == [#(10, Kept), #(11, FreshOnly)]
+}
+
+/// What the resident runtime does with code that a fresh runtime could
+/// answer differently for. Each case is a package of Erlang modules, and a
+/// request is the number of a mutant and its tests. An answer comes with
+/// whether the runtime stays for the next request.
+fn resident_cases() -> Nil {
+  let passed = Ok(#(0, ""))
+  let run = fn(name) { "resident_case_test:" <> name <> ":20000" }
+  let stopped = fn(status, name) { Ok(#(status, run(name) <> "\n")) }
+  let tests =
+    "-module(resident_case_test).
+-export([passes_test/0, makes_an_atom_test/0, finds_no_atom_test/0,
+         writes_a_term_test/0, finds_no_term_test/0, grows_test/0,
+         never_ends_test/0]).
+
+passes_test() -> ok.
+
+%% The compiler must not know the name.
+name() -> put(resident_case_name, \"resident_case_made\"), get(resident_case_name).
+
+makes_an_atom_test() -> list_to_atom(name()).
+
+finds_no_atom_test() ->
+    try list_to_existing_atom(name()) of
+        _ -> exit(found)
+    catch
+        error:badarg -> ok
+    end.
+
+writes_a_term_test() -> persistent_term:put(resident_case_term, 1).
+
+finds_no_term_test() -> none = persistent_term:get(resident_case_term, none).
+
+grows_test() -> grow([]).
+
+grow(List) -> grow([List, List | List]).
+
+never_ends_test() -> never_ends_test().
+"
+  let cache =
+    "-module(resident_case_cache).
+-on_load(init/0).
+-export([read/0]).
+
+init() -> persistent_term:put(resident_case_cache, metamon_schema_ffi:active()).
+
+read() -> persistent_term:get(resident_case_cache).
+"
+  // With the module that reads the number of the active mutant, as a copy
+  // with built-in mutants has it.
+  let only_tests = [
+    #("metamon_schema_ffi", schema.ffi_source),
+    #("resident_case_test", tests),
+  ]
+  // Tests that only compute leave the runtime as it was.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), run("finds_no_atom_test")]),
+      #(2, [run("finds_no_term_test")]),
+    ])
+    == [#(passed, True), #(passed, True)]
+  // A module that reads the mutant when it is loaded has the result of no
+  // mutant here and that of mutant 1 in a fresh runtime.
+  assert resident_answers([#("resident_case_cache", cache), ..only_tests], [
+      #(1, [run("passes_test")]),
+    ])
+    == [#(Error(Nil), False)]
+  // An atom stays for good, so the next mutant gets another runtime, where
+  // the test that expects none passes as in a fresh one.
+  assert resident_answers(only_tests, [
+      #(1, [run("makes_an_atom_test")]),
+      #(2, [run("finds_no_atom_test")]),
+    ])
+    == [#(passed, False), #(passed, True)]
+  // So does a term, and a fresh runtime has to run that test again.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), run("writes_a_term_test")]),
+      #(2, [run("finds_no_term_test")]),
+    ])
+    == [#(Error(Nil), False), #(passed, True)]
+  // A test that the runtime stops for its memory fails, and the tests after
+  // it would run slower.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), run("grows_test"), run("passes_test")]),
+      #(2, [run("passes_test")]),
+    ])
+    == [#(stopped(10, "grows_test"), False), #(passed, True)]
+  // A test that runs past its time here could end in time in a fresh
+  // runtime, so a fresh one has to say.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), "resident_case_test:never_ends_test:300"]),
+      #(2, [run("passes_test")]),
+    ])
+    == [#(Error(Nil), False), #(passed, True)]
+}
+
+@external(erlang, "mutation_test_ffi", "resident_answers")
+fn resident_answers(
+  sources: List(#(String, String)),
+  requests: List(#(Int, List(String))),
+) -> List(#(Result(#(Int, String), Nil), Bool)) {
+  let _ = #(sources, requests)
+  []
 }
 
 /// `run`, then the commands that read its results.

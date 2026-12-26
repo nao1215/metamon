@@ -18,6 +18,7 @@
     parallel_map/2,
     parallel_queue/3,
     resident_run/7,
+    resident_reply/3,
     monotonic_milliseconds/0,
     find_executable/1,
     run_command/4,
@@ -143,17 +144,26 @@ parallel_map(Items, Fun) ->
 %% takes the next item that no worker has taken, so a worker with slow items
 %% takes fewer of them. Fun returns {ok, Value} or {error, Reason}. After an
 %% error no worker takes another item, and the first error in the order of
-%% the items is returned.
+%% the items is returned. A worker that ends without its results would leave
+%% the caller waiting, so that is an error of the caller.
 parallel_queue(Workers, Items, Fun) ->
     Table = list_to_tuple(Items),
     Next = atomics:new(1, []),
     Parent = self(),
-    Refs = [begin
-                Ref = make_ref(),
-                spawn_link(fun() -> Parent ! {Ref, take(Worker, Table, Next, Fun, [])} end),
-                Ref
-            end || Worker <- Workers],
-    Taken = lists:append([receive {Ref, Results} -> Results end || Ref <- Refs]),
+    Started = [begin
+                   Ref = make_ref(),
+                   {_, Monitor} = spawn_opt(
+                       fun() -> Parent ! {Ref, take(Worker, Table, Next, Fun, [])} end,
+                       [link, monitor]),
+                   {Ref, Monitor}
+               end || Worker <- Workers],
+    Taken = lists:append([receive
+                              {Ref, Results} ->
+                                  erlang:demonitor(Monitor, [flush]),
+                                  Results;
+                              {'DOWN', Monitor, process, _, Reason} ->
+                                  erlang:error({metamon_worker_ended, Reason})
+                          end || {Ref, Monitor} <- Started]),
     Results = [Result || {_, Result} <- lists:keysort(1, Taken)],
     case [Error || {error, _} = Error <- Results] of
         [Error | _] -> Error;
@@ -239,19 +249,18 @@ keep_tail(Port, Head, Tail, Data, Dropped) ->
 
 %% Run Tests, each "module:function:milliseconds", with mutant Number active
 %% in the resident runtime of Directory and return {ok, {Status, Output}} as
-%% `metamon_tests:run/0` would give them in a fresh runtime: 0, or 10 or 11
-%% with the test that stopped the run on a line. `metamon_tests:serve/0`
+%% `metamon_tests:run/0` would give them in a fresh runtime: 0, or 10 with
+%% the test that failed on a line. `metamon_tests:serve/0`
 %% describes the runtime. The calling process starts it with Executable,
 %% Arguments and Environment on the first call and keeps it, by Directory,
 %% until the process ends.
 %%
 %% {error, nil} says that a fresh runtime could answer differently, so the
-%% caller has to start one: the resident runtime did not start, it ended, or
-%% a test did more in it than compute. Such a test leaves the runtime in a
-%% state that a fresh one does not have, so it ends and the next call starts
-%% another. It also ends, after its answer, when a test took much memory. A
-%% run that takes more than Seconds is stopped and gives 124, the status of
-%% `timeout`.
+%% caller has to start one: the resident runtime did not start, it ended, a
+%% test did more in it than compute or ran past its milliseconds, or the run
+%% took more than Seconds. The runtime ends then and the next call starts
+%% another. It also ends, after its answer, when a test took much memory or
+%% made an atom.
 resident_run(Executable, Arguments, Directory, Environment, Number, Tests, Seconds) ->
     Key = {metamon_resident, Directory},
     case resident(Key, Executable, Arguments, Directory, Environment) of
@@ -274,13 +283,11 @@ resident_run(Executable, Arguments, Directory, Environment, Number, Tests, Secon
 
 resident_answer(_, _, _, {reply, [<<"clean">> | Fields]}) ->
     resident_status(Fields);
-%% The runtime halts after an answer that says it took much memory.
+%% The runtime halts after an answer that says a test left it slower or with
+%% another atom.
 resident_answer(Key, Port, _, {reply, [<<"spent">> | Fields]}) ->
     resident_end(Key, Port, undefined),
     resident_status(Fields);
-resident_answer(Key, Port, OsPid, timeout) ->
-    resident_end(Key, Port, OsPid),
-    {ok, {124, <<>>}};
 %% The runtime halts after it says that a test did more than compute.
 resident_answer(Key, Port, _, {reply, [<<"dirty">> | _]}) ->
     resident_end(Key, Port, undefined),
@@ -302,7 +309,9 @@ resident_status([Status, Spec]) ->
 -define(RESIDENT_START, 30000).
 
 %% The resident runtime of this process under Key, started when there is
-%% none. A runtime that does not start is not tried again.
+%% none. A runtime that does not start is not tried again. Neither is one
+%% that says anything but "clean" when it is ready, which is how it tells
+%% that it would not answer as a fresh one.
 resident(Key, Executable, Arguments, Directory, Environment) ->
     case get(Key) of
         {Port, OsPid} ->
@@ -315,7 +324,8 @@ resident(Key, Executable, Arguments, Directory, Environment) ->
                     put(Key, unavailable),
                     error;
                 Path ->
-                    Port = open_port(
+                    %% The system can refuse another program.
+                    try open_port(
                         {spawn_executable, Path},
                         [{args, [unicode:characters_to_list(A) || A <- Arguments]},
                          {cd, unicode:characters_to_list(Directory)},
@@ -323,42 +333,59 @@ resident(Key, Executable, Arguments, Directory, Environment) ->
                                 || {Name, Value} <- Environment]},
                          exit_status, stderr_to_stdout, binary, hide, use_stdio,
                          {line, 65536}]
-                    ),
-                    OsPid = case erlang:port_info(Port, os_pid) of
-                        {os_pid, Pid} -> Pid;
-                        undefined -> undefined
-                    end,
-                    Deadline = erlang:monotonic_time(millisecond) + ?RESIDENT_START,
-                    case resident_reply(Port, <<"ready">>, Deadline) of
-                        {reply, [<<"clean">>]} ->
-                            put(Key, {Port, OsPid}),
-                            {ok, Port, OsPid};
-                        ended ->
-                            resident_end(Key, Port, undefined),
-                            put(Key, unavailable),
-                            error;
-                        _ ->
-                            resident_end(Key, Port, OsPid),
+                    ) of
+                        Port -> resident_ready(Key, Port)
+                    catch
+                        error:_ ->
                             put(Key, unavailable),
                             error
                     end
             end
     end.
 
-%% The fields after Id on the line that the resident runtime writes for it.
-%% Everything else the runtime and its tests print is thrown away.
+resident_ready(Key, Port) ->
+    OsPid = case erlang:port_info(Port, os_pid) of
+        {os_pid, Pid} -> Pid;
+        undefined -> undefined
+    end,
+    Deadline = erlang:monotonic_time(millisecond) + ?RESIDENT_START,
+    case resident_reply(Port, <<"ready">>, Deadline) of
+        {reply, [<<"clean">>]} ->
+            put(Key, {Port, OsPid}),
+            {ok, Port, OsPid};
+        ended ->
+            resident_end(Key, Port, undefined),
+            put(Key, unavailable),
+            error;
+        _ ->
+            resident_end(Key, Port, OsPid),
+            put(Key, unavailable),
+            error
+    end.
+
+%% The fields after Id on the line that the resident runtime writes for it,
+%% `ended` when the runtime ends first and `timeout` at Deadline, a reading
+%% of the clock in milliseconds. Everything else the runtime and its tests
+%% print is thrown away. The clock is read before every line, since a
+%% runtime that keeps printing would always have one waiting. Exported for
+%% its test.
 resident_reply(Port, Id, Deadline) ->
     Prefix = <<"metamon-resident ", Id/binary, " ">>,
     Size = byte_size(Prefix),
-    receive
-        {Port, {data, {eol, <<Prefix:Size/binary, Rest/binary>>}}} ->
-            {reply, binary:split(Rest, <<" ">>, [global, trim_all])};
-        {Port, {data, _}} ->
-            resident_reply(Port, Id, Deadline);
-        {Port, {exit_status, _}} ->
-            ended
-    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
-        timeout
+    case Deadline - erlang:monotonic_time(millisecond) of
+        Left when Left =< 0 ->
+            timeout;
+        Left ->
+            receive
+                {Port, {data, {eol, <<Prefix:Size/binary, Rest/binary>>}}} ->
+                    {reply, binary:split(Rest, <<" ">>, [global, trim_all])};
+                {Port, {data, _}} ->
+                    resident_reply(Port, Id, Deadline);
+                {Port, {exit_status, _}} ->
+                    ended
+            after Left ->
+                timeout
+            end
     end.
 
 %% Forget the resident runtime under Key and close its port, which makes it

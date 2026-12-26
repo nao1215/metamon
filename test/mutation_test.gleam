@@ -637,6 +637,156 @@ pub fn no_item_starts_after_an_error_test() {
   assert bump("no_item_starts_after_an_error") == 3
 }
 
+/// A worker that ends without a result must not leave the run waiting.
+pub fn a_worker_that_ends_without_a_result_is_an_error_test() {
+  use <- on_erlang
+  assert queue_worker_ends() == "raised"
+}
+
+@external(erlang, "mutation_test_ffi", "queue_worker_ends")
+fn queue_worker_ends() -> String {
+  ""
+}
+
+// The resident runtime --------------------------------------------------------
+
+/// Lines that are already there must not let an answer in after the time
+/// of the run is over.
+pub fn no_answer_counts_after_the_deadline_test() {
+  use <- on_erlang
+  assert late_reply() == "timeout"
+}
+
+@external(erlang, "mutation_test_ffi", "late_reply")
+fn late_reply() -> String {
+  ""
+}
+
+pub fn a_runtime_that_cannot_start_leaves_the_run_to_a_fresh_one_test() {
+  use <- on_erlang
+  assert resident_start_fails()
+}
+
+@external(erlang, "mutation_test_ffi", "resident_start_fails")
+fn resident_start_fails() -> Bool {
+  True
+}
+
+/// The runtime has no `on_load` attribute to go by.
+pub fn a_module_with_c_code_is_told_from_one_without_test() {
+  use <- on_erlang
+  assert native_modules() == #(True, False)
+}
+
+@external(erlang, "mutation_test_ffi", "native_modules")
+fn native_modules() -> #(Bool, Bool) {
+  #(True, False)
+}
+
+fn split(
+  tests: List(test_map.TestCase),
+  kept: fn(List(test_map.TestCase), Int) -> Result(#(Int, String), Nil),
+  clock: List(Int),
+) -> #(Result(#(Int, String), Nil), mutation.Place, List(#(List(String), Int))) {
+  let name = fn(tests: List(test_map.TestCase)) {
+    list.map(tests, fn(test_case) { test_case.function })
+  }
+  let #(ran, place) =
+    mutation.split_run(
+      tests,
+      open: fn(test_case) { string.starts_with(test_case.function, "open") },
+      seconds: 60,
+      kept:,
+      fresh: fn(tests, seconds) {
+        let _ = bump_by("split_fresh", name(tests), seconds)
+        Ok(#(10, "fresh"))
+      },
+      now: fn() {
+        let assert Ok(now) =
+          list.drop(clock, bump("split_clock" <> string.inspect(clock)) - 1)
+          |> list.first
+        now
+      },
+    )
+  #(ran, place, taken("split_fresh"))
+}
+
+/// The tests before the first open one took 35 of the 60 seconds, so the
+/// others get the 25 that are left, as when one runtime runs them all.
+pub fn the_fresh_part_of_a_run_gets_the_time_that_is_left_test() {
+  use <- on_erlang
+  let tests = [test_case("closed_a"), test_case("closed_b"), test_case("open")]
+  let kept = fn(tests, seconds) {
+    assert list.length(tests) == 2 && seconds == 60
+    Ok(#(0, ""))
+  }
+  assert split(tests, kept, [1000, 36_000])
+    == #(Ok(#(10, "fresh")), mutation.KeptThenFresh(2), [#(["open"], 25)])
+  // A part of a second does not count for the run.
+  assert split(tests, kept, [2000, 37_999])
+    == #(Ok(#(10, "fresh")), mutation.KeptThenFresh(2), [#(["open"], 24)])
+}
+
+/// With no second left the run is over, as the timeout command would end it.
+pub fn a_run_with_no_time_left_is_a_timeout_test() {
+  use <- on_erlang
+  let tests = [test_case("closed"), test_case("open")]
+  assert split(tests, fn(_, _) { Ok(#(0, "")) }, [3000, 62_500])
+    == #(Ok(#(124, "")), mutation.KeptThenFresh(1), [])
+}
+
+pub fn the_kept_runtime_answers_for_a_test_that_stops_the_run_test() {
+  use <- on_erlang
+  let tests = [test_case("closed"), test_case("open")]
+  assert split(tests, fn(_, _) { Ok(#(10, "closed")) }, [4000, 4001])
+    == #(Ok(#(10, "closed")), mutation.Kept, [])
+  // Tests that are not open and all pass need no fresh runtime.
+  assert split([test_case("closed")], fn(_, _) { Ok(#(0, "")) }, [5000, 5001])
+    == #(Ok(#(0, "")), mutation.Kept, [])
+}
+
+/// When the kept runtime cannot answer, or the first test is open, a fresh
+/// one runs every test with all the time.
+pub fn a_fresh_runtime_runs_what_the_kept_one_cannot_test() {
+  use <- on_erlang
+  let tests = [test_case("closed"), test_case("open")]
+  assert split(tests, fn(_, _) { Error(Nil) }, [6000, 30_000])
+    == #(Ok(#(10, "fresh")), mutation.FreshOnly, [#(["closed", "open"], 60)])
+  let tests = [test_case("open"), test_case("closed")]
+  // The kept runtime is not asked: its answer would stop the run.
+  assert split(tests, fn(_, _) { Ok(#(11, "kept")) }, [7000])
+    == #(Ok(#(10, "fresh")), mutation.FreshOnly, [#(["open", "closed"], 60)])
+}
+
+/// `run` only needs the rows, so it keeps no run of tests.
+pub fn a_run_keeps_its_runs_of_tests_only_when_asked_test() {
+  let tests = [test_case("closed")]
+  assert mutation.noted(False, tests, Ok(#(0, "")), mutation.Kept) == []
+  assert mutation.noted(True, tests, stopped(10, "closed"), mutation.Kept)
+    == [
+      mutation.TestRun(
+        tests: test_map.run_arguments(tests),
+        status: 10,
+        stopped: "m:closed",
+        place: mutation.Kept,
+      ),
+    ]
+}
+
+/// Keeps what a fake was called with under `name`.
+@external(erlang, "mutation_test_ffi", "bump_by")
+fn bump_by(name: String, tests: List(String), seconds: Int) -> Nil {
+  let _ = #(name, tests, seconds)
+  Nil
+}
+
+/// What `bump_by` kept under `name`, in order, which it forgets.
+@external(erlang, "mutation_test_ffi", "taken")
+fn taken(name: String) -> List(#(List(String), Int)) {
+  let _ = name
+  []
+}
+
 @external(erlang, "mutation_test_ffi", "sleep")
 fn sleep(milliseconds: Int) -> Nil {
   let _ = milliseconds

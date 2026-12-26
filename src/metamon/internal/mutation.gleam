@@ -467,7 +467,7 @@ fn run(
   files: List(String),
   shard: Shard,
 ) -> Result(Int, MutationError) {
-  use ran <- result.try(run_all(workers, exclude, files, shard, Resident))
+  use ran <- result.try(run_all(workers, exclude, files, shard, Resident, False))
   let rows = list.map(ran.decisions, fn(decision) { decision.row })
   use _ <- result.map(
     write_results(Results(files: ran.files, excluded: exclude, shard:, rows:)),
@@ -483,10 +483,10 @@ fn run(
   0
 }
 
-/// One mutant of a run: its row, which tests gave it its status and every
-/// run of tests that led there, in order. With `Both`, `compared` holds the
-/// same runs done the resident way, and is empty for a mutant that is
-/// compiled alone.
+/// One mutant of a run: its row, which tests gave it its status and, for
+/// `run_traced`, every run of tests that led there, in order. With `Both`,
+/// `compared` holds the same runs done the resident way, and is empty for a
+/// mutant that is compiled alone.
 pub type Decision {
   Decision(
     row: Row,
@@ -498,9 +498,20 @@ pub type Decision {
 
 /// One run of tests for a mutant, short of the whole suite: the tests as
 /// `metamon_tests:run/0` takes them, its exit status, the test that stopped
-/// it or an empty string, and whether a resident runtime gave the answer.
+/// it or an empty string, and which runtime ran them.
 pub type TestRun {
-  TestRun(tests: List(String), status: Int, stopped: String, resident: Bool)
+  TestRun(tests: List(String), status: Int, stopped: String, place: Place)
+}
+
+/// The runtime that ran the tests of one run.
+pub type Place {
+  /// The resident runtime of the copy, which gave the answer.
+  Kept
+  /// The resident runtime for this many tests, which all passed there, then
+  /// a fresh one for the others, the first of which is open.
+  KeptThenFresh(passed: Int)
+  /// A fresh runtime for them all.
+  FreshOnly
 }
 
 /// The chosen modules of a run, whether its progress was drawn as dots, and
@@ -530,7 +541,7 @@ pub fn run_traced(
   shard shard: Shard,
   way way: Way,
 ) -> Result(List(Decision), MutationError) {
-  run_all(workers, exclude, files, shard, way)
+  run_all(workers, exclude, files, shard, way, True)
   |> result.map(fn(ran) { ran.decisions })
 }
 
@@ -540,6 +551,7 @@ fn run_all(
   files: List(String),
   shard: Shard,
   way: Way,
+  traced: Bool,
 ) -> Result(Outcome, MutationError) {
   use #(files, sources, mutants) <- result.try(mutants_to_run(
     exclude,
@@ -582,6 +594,7 @@ fn run_all(
       built:,
       dots: progress_start(),
       way:,
+      traced:,
     )
   let ran = run_mutants(projects, numbered, sources, runner)
   // The row of marks is closed before anything else is printed, an error
@@ -632,8 +645,9 @@ fn run_mutants(
 /// What every mutant of a run shares: the timeout command, the milliseconds
 /// the whole suite took without a mutant and the seconds it may take with
 /// one, the tests each line runs, the numbers of the mutants built into the
-/// copies, whether the progress is drawn as dots, and where the tests of a
-/// built-in mutant run.
+/// copies, whether the progress is drawn as dots, where the tests of a
+/// built-in mutant run, and whether every run of tests is kept for
+/// `Decision`. A run of many mutants would fill the memory with them.
 type Runner {
   Runner(
     timeout_command: String,
@@ -643,6 +657,7 @@ type Runner {
     built: Set(Int),
     dots: Bool,
     way: Way,
+    traced: Bool,
   )
 }
 
@@ -1416,7 +1431,11 @@ fn mutant_status(
                 _ -> Error(CompileError)
               }
             },
-            run: run_noted(project, mapping, _, limit, #(active, runner.way)),
+            run: run_noted(project, mapping, _, limit, #(
+              active,
+              runner.way,
+              runner.traced,
+            )),
             run_long: fn(test_case) {
               let #(argument, seconds) = test_map.endless_run(test_case)
               run_metamon_tests(
@@ -1436,33 +1455,34 @@ fn mutant_status(
   }
 }
 
-/// Runs `tests` for the mutant that `project` holds and keeps the run for
-/// `noted_runs`. `active` holds the number of a built-in mutant and where
-/// its tests run. Any other mutant gets a fresh runtime.
+/// Runs `tests` for the mutant that `project` holds. `active` holds the
+/// number of a built-in mutant, where its tests run and whether the run is
+/// kept for `noted_runs`. Any other mutant gets a fresh runtime.
 fn run_noted(
   project: String,
   mapping: Mapping,
   tests: List(TestCase),
   limit: #(String, Int),
-  active: #(Option(Int), Way),
+  active: #(Option(Int), Way, Bool),
 ) -> Ran {
+  let #(number, way, traced) = active
   let fresh = fn(environment) {
     let ran = run_tests(project, mapping, tests, limit, environment)
-    note_run(runs_key, tests, ran, False)
+    note_run(runs_key, noted(traced, tests, ran, FreshOnly))
     ran
   }
   let resident = fn(number, key) {
-    let #(ran, resident) =
+    let #(ran, place) =
       run_built_in_tests(project, mapping, tests, limit, number)
-    note_run(key, tests, ran, resident)
+    note_run(key, noted(traced, tests, ran, place))
     ran
   }
   let numbered = fn(number) { [#(schema.variable, int.to_string(number))] }
-  case active {
-    #(None, _) -> fresh([])
-    #(Some(number), Fresh) -> fresh(numbered(number))
-    #(Some(number), Resident) -> resident(number, runs_key)
-    #(Some(number), Both) -> {
+  case number, way {
+    None, _ -> fresh([])
+    Some(number), Fresh -> fresh(numbered(number))
+    Some(number), Resident -> resident(number, runs_key)
+    Some(number), Both -> {
       let ran = fresh(numbered(number))
       let _ = resident(number, compared_key)
       ran
@@ -1476,13 +1496,14 @@ const runs_key: String = "metamon_mutation_runs"
 /// The key of those runs done the resident way.
 const compared_key: String = "metamon_mutation_compared"
 
-/// Keeps one run of `tests` under `key` for `noted_runs`.
-fn note_run(
-  key: String,
+/// One run of `tests` as `Decision` holds it, or nothing unless `traced`.
+pub fn noted(
+  traced: Bool,
   tests: List(TestCase),
-  ran: Ran,
-  resident: Bool,
-) -> Nil {
+  ran: Result(#(Int, String), Nil),
+  place: Place,
+) -> List(TestRun) {
+  use <- bool.guard(!traced, [])
   let #(status, output) = result.unwrap(ran, #(-1, ""))
   let stopped =
     failed_test(output, tests)
@@ -1490,9 +1511,16 @@ fn note_run(
       test_case.module <> ":" <> test_case.function
     })
     |> option.unwrap("")
-  let run =
-    TestRun(tests: test_map.run_arguments(tests), status:, stopped:, resident:)
-  process_state.put(key, [run, ..process_state.read(key, or: [])])
+  [TestRun(tests: test_map.run_arguments(tests), status:, stopped:, place:)]
+}
+
+/// Keeps `runs` under `key` for `noted_runs`.
+fn note_run(key: String, runs: List(TestRun)) -> Nil {
+  case runs {
+    [] -> Nil
+    _ ->
+      process_state.put(key, list.append(runs, process_state.read(key, or: [])))
+  }
 }
 
 /// The runs that `note_run` kept in this process under `key`, in order,
@@ -1697,55 +1725,84 @@ fn run_tests(
   }
 }
 
-/// Runs `tests` for the built-in mutant `number` and says whether the
-/// resident runtime of `project` gave the answer. The tests run in order
-/// until one fails, and a test that is not open leaves nothing behind for
-/// the tests after it. So those before the first open test run in the
-/// resident runtime, and when they pass, the others run in a fresh one as
-/// `run_tests` runs them. When the resident runtime cannot answer for a
-/// fresh one, `run_tests` runs them all.
+/// Runs `tests` for the built-in mutant `number` and says which runtime ran
+/// them. `split_run` says how the resident runtime of `project` and a fresh
+/// one share them.
 fn run_built_in_tests(
   project: String,
   mapping: Mapping,
   tests: List(TestCase),
   limit: #(String, Int),
   number: Int,
-) -> #(Ran, Bool) {
+) -> #(Ran, Place) {
   let active = [#(schema.variable, int.to_string(number))]
-  let seconds = int.min(test_map.run_timeout(tests), limit.1)
-  let #(closed, others) =
-    list.split_while(tests, fn(test_case) {
-      !set.contains(mapping.open, test_case)
-    })
-  let fresh = fn() { run_tests(project, mapping, tests, limit, active) }
-  use <- bool.lazy_guard(closed == [], fn() { #(fresh(), False) })
-  let answer =
-    resident_run(
-      mapping.erl,
-      list.flatten([
-        ["-noinput", "-pa", ..mapping.paths],
-        ["-eval", "metamon_tests:serve().", "-extra", mapping.package],
-      ]),
-      in: project,
-      with: schema.with_number([#("ERL_ZFLAGS", test_flags())]),
-      active: number,
-      tests: test_map.run_arguments(closed),
-      seconds:,
-    )
-  case answer, others {
-    Error(Nil), _ -> #(fresh(), False)
-    Ok(#(0, _)), [_, ..] -> #(
-      // As long as the run of them all may take.
+  split_run(
+    tests,
+    open: set.contains(mapping.open, _),
+    seconds: int.min(test_map.run_timeout(tests), limit.1),
+    kept: fn(tests, seconds) {
+      resident_run(
+        mapping.erl,
+        list.flatten([
+          ["-noinput", "-pa", ..mapping.paths],
+          ["-eval", "metamon_tests:serve().", "-extra", mapping.package],
+        ]),
+        in: project,
+        with: schema.with_number([#("ERL_ZFLAGS", test_flags())]),
+        active: number,
+        tests: test_map.run_arguments(tests),
+        seconds:,
+      )
+    },
+    fresh: fn(tests, seconds) {
       run_metamon_tests(
         project,
         mapping,
-        test_map.run_arguments(others),
+        test_map.run_arguments(tests),
         #(limit.0, seconds),
         active,
-      ),
-      False,
-    )
-    Ok(stopped), _ -> #(Ok(stopped), True)
+      )
+    },
+    now: monotonic_milliseconds,
+  )
+}
+
+/// Runs `tests`, which may take `seconds` as a whole, and says which runtime
+/// ran them. The tests run in order until one fails, and a test that is not
+/// `open` leaves nothing behind for the tests after it. So those before the
+/// first open test run in the `kept` runtime, and when they pass, the others
+/// run in a `fresh` one for the seconds that are left at that reading of
+/// `now`, in milliseconds. One runtime that runs them all has no more time
+/// either, so a run that is too slow stays too slow. When the kept runtime
+/// cannot answer for a fresh one, a fresh one runs them all.
+pub fn split_run(
+  tests: List(TestCase),
+  open open: fn(TestCase) -> Bool,
+  seconds seconds: Int,
+  kept kept: fn(List(TestCase), Int) -> Result(#(Int, String), Nil),
+  fresh fresh: fn(List(TestCase), Int) -> Result(#(Int, String), Nil),
+  now now: fn() -> Int,
+) -> #(Result(#(Int, String), Nil), Place) {
+  let #(closed, others) =
+    list.split_while(tests, fn(test_case) { !open(test_case) })
+  use <- bool.lazy_guard(closed == [], fn() {
+    #(fresh(tests, seconds), FreshOnly)
+  })
+  let started = now()
+  case kept(closed, seconds), others {
+    Error(Nil), _ -> #(fresh(tests, seconds), FreshOnly)
+    Ok(#(0, _)), [_, ..] -> {
+      // A part of a second is lost, since the timeout command of some
+      // systems only takes whole ones.
+      let left = { seconds * 1000 - { now() - started } } / 1000
+      let ran = case left >= 1 {
+        True -> fresh(others, left)
+        // What the timeout command gives, which takes 0 for no limit.
+        False -> Ok(#(124, ""))
+      }
+      #(ran, KeptThenFresh(list.length(closed)))
+    }
+    Ok(stopped), _ -> #(Ok(stopped), Kept)
   }
 }
 
@@ -2659,10 +2716,11 @@ pub fn parallel_queue(
 /// Runs `tests`, as `metamon_tests:run/0` takes them, with the built-in
 /// mutant `active` in the resident runtime of `project`, which this process
 /// starts with `executable`, `arguments` and `environment` when it has none.
-/// The answer is the exit status and the output of `metamon_tests:run/0`, or
-/// 124 after `seconds`. `Error(Nil)` means that a fresh runtime could
-/// answer differently: the resident one did not start, it ended, or a test
-/// did more in it than compute. Other targets have no resident runtime.
+/// The answer is the exit status and the output of `metamon_tests:run/0`
+/// when every test passed or one failed. `Error(Nil)` means that a fresh
+/// runtime could answer differently: the resident one did not start, it
+/// ended, a test did more in it than compute or ran past its time, or the
+/// run took more than `seconds`. Other targets have no resident runtime.
 @external(erlang, "metamon_ffi", "resident_run")
 fn resident_run(
   executable: String,

@@ -114,9 +114,16 @@ pub fn main() -> Nil {
 
 # Runs the mutants the given way and compares the runs that were done both
 # ways. `run_traced` gives {decision, Row, Evidence, Runs, Compared} with
-# {test_run, Tests, Status, Stopped, Resident} in the two lists. A run that
-# a fresh runtime answered both times can still differ, when its tests draw
-# their input: that is not a difference between the two ways.
+# {test_run, Tests, Status, Stopped, Place} in the two lists. The place of a
+# compared run is kept when the resident runtime answered, fresh_only when a
+# fresh one ran every test again, and {kept_then_fresh, N} when the resident
+# one passed the first N tests and a fresh one ran the others.
+#
+# The run fails when the resident runtime answers differently: a kept run
+# differs, or the fresh run stops at one of the N tests that the resident
+# runtime passed. The other differences are counted and shown without
+# failing. The first of the tests that a fresh runtime ran both times is an
+# open one, which can draw its input and stop one run and not the next.
 TRACED = """
 {{ok, Decisions}} = 'metamon@internal@mutation':run_traced({workers}, [], [], whole, {way}),
 Answer = fun({{test_run, T, S, St, _}}) -> {{T, S, St}} end,
@@ -124,12 +131,26 @@ Pairs = [{{Row, Fresh, Again}}
          || {{decision, Row, _, Runs, Compared}} <- Decisions, Compared =/= [],
             {{Fresh, Again}} <- lists:zip(Runs, Compared)],
 Differ = [Pair || {{_, Fresh, Again}} = Pair <- Pairs, Answer(Fresh) =/= Answer(Again)],
-Resident = [Pair || {{_, _, {{test_run, _, _, _, true}}}} = Pair <- Differ],
+Among = fun(Stopped, Specs) ->
+    Start = <<Stopped/binary, ":">>,
+    Stopped =/= <<>> andalso
+        lists:any(fun(Spec) -> binary:match(Spec, Start) =:= {{0, byte_size(Start)}} end, Specs)
+end,
+Wrong = fun({{_, {{test_run, _, _, Stopped, _}}, {{test_run, Tests, _, _, Place}}}}) ->
+    case Place of
+        kept -> true;
+        {{kept_then_fresh, Passed}} -> Among(Stopped, lists:sublist(Tests, Passed));
+        fresh_only -> false
+    end
+end,
+Resident = [Pair || Pair <- Differ, Wrong(Pair)],
 Runs = [Run || {{decision, _, _, R, C}} <- Decisions,
                Run <- case C of [] -> R; _ -> C end],
-Answered = [Run || {{test_run, _, _, _, true}} = Run <- Runs],
-io:format("~B mutants, ~B runs of tests, ~B answered by the resident runtime~n",
-          [length(Decisions), length(Runs), length(Answered)]),
+Kept = [Run || {{test_run, _, _, _, kept}} = Run <- Runs],
+Split = [Run || {{test_run, _, _, _, {{kept_then_fresh, _}}}} = Run <- Runs],
+io:format("~B mutants, ~B runs of tests, ~B answered by the resident runtime, "
+          "~B more started there~n",
+          [length(Decisions), length(Runs), length(Kept), length(Split)]),
 Show = fun({{{{row, File, Line, _, _, Mutator, _, _}}, Fresh, Again}}) ->
     {{_, S1, St1}} = Answer(Fresh),
     {{_, S2, St2}} = Answer(Again),
@@ -140,7 +161,7 @@ case '{way}' of
         io:format("~B of ~B runs differ where the resident runtime answered~n",
                   [length(Resident), length(Pairs)]),
         lists:foreach(Show, Resident),
-        io:format("~B runs differ where a fresh runtime answered both times~n",
+        io:format("~B runs differ in tests that a fresh runtime ran both times~n",
                   [length(Differ -- Resident)]),
         lists:foreach(Show, Differ -- Resident);
     _ -> ok
@@ -167,7 +188,7 @@ def write_project(functions: int, metamon: pathlib.Path) -> None:
     for directory in ("src", "test"):
         (WORK / directory).mkdir(parents=True, exist_ok=True)
     files = {
-        "gleam.toml": MANIFEST.format(metamon=metamon),
+        "gleam.toml": MANIFEST.format(metamon=metamon.as_posix()),
         "src/bench_subject.gleam": "".join(source),
         "test/bench_subject_test.gleam": "".join(tests),
     }

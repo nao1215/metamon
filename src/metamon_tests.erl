@@ -15,7 +15,7 @@
 %% `_test` and that takes no arguments, as eunit finds it. A generator
 %% (`_test_`) is not run here; `gleam test` still runs it.
 
--export([map/0, run/0, serve/0]).
+-export([map/0, run/0, serve/0, native/1]).
 
 %% Plain arguments: the file to write, the package, this share and the
 %% number of shares, the modules to measure, `--` and the test modules. A
@@ -192,21 +192,34 @@ parse_spec(Spec) ->
 %% "id number spec spec ...": the number of the active mutant and the tests
 %% as `run/0` takes them. The answer is a line on standard output,
 %% "metamon-resident id clean 0" when every test passed and
-%% "metamon-resident id clean status spec" for the first test that failed
-%% (10) or ran past its milliseconds (11). The first line is
-%% "metamon-resident ready clean".
+%% "metamon-resident id clean 10 spec" for the first test that failed. The
+%% first line is "metamon-resident ready clean".
+%%
+%% A fresh runtime has the number of its mutant from the start. This one
+%% starts the package and loads every module with no mutant active, so code
+%% that runs then and reaches a mutated expression could keep another result
+%% than in a fresh runtime. Each of those expressions reads the number, and
+%% the reads are counted: after one the first line is
+%% "metamon-resident ready startup" and the runtime halts.
 %%
 %% Every test is watched as `map/0` watches it. A test that did more than
 %% compute and read environment variables may have left something behind
 %% that the tests of a fresh runtime would not find, so the answer is
 %% "metamon-resident id dirty" and the runtime halts.
 %%
-%% A process that the runtime stops for the memory it takes slows the tests
-%% after it: the same test then took about twice as long, which is enough to
-%% run past its milliseconds. So after a test whose process was killed, or
-%% in which a process grew past `?LARGE_HEAP`, the answer says "spent" in
-%% place of "clean" and the runtime halts. The answer itself counts, since no
-%% such test ran before it. The runtime also halts when its input ends.
+%% So it is for a test that runs past its milliseconds. A test took up to
+%% half as long again here as in a fresh runtime, so a fresh one could still
+%% see it end in time.
+%%
+%% Two things stay behind that the watch does not see. A process that the
+%% runtime stops for the memory it takes slows the tests after it: the same
+%% test then took about twice as long, which is enough to run past its
+%% milliseconds. And an atom that a test makes is there for every test
+%% after it. So after a test whose process was killed, in which a process
+%% grew past `?LARGE_HEAP`, or that left more atoms than there were, the
+%% answer says "spent" in place of "clean" and the runtime halts. The answer
+%% itself counts, since no such test ran before it. The runtime also halts
+%% when its input ends.
 serve() ->
     %% With `-noinput` nothing else reads the input.
     Port = open_port({fd, 0, 1}, [binary, {line, 65536}, eof]),
@@ -244,9 +257,18 @@ serve_io(Port, Runner, Partial) ->
 
 serve_start(Owner) ->
     [Package] = init:get_plain_arguments(),
+    Reads = count_mutant_reads(),
     {ok, _} = application:ensure_all_started(list_to_atom(Package)),
-    read_active_mutant(),
+    %% Loads every module, which runs the code they have for that.
     trace_effects(),
+    case mutant_reads(Reads) of
+        0 ->
+            ok;
+        _ ->
+            Owner ! {answer, [<<"ready">>, <<"startup">>], halt},
+            receive after infinity -> ok end
+    end,
+    read_active_mutant(),
     %% A module with mutants built in reads the number of the active one on
     %% every mutated expression, and a traced call would slow each of them.
     %% Reading a term leaves nothing behind, and a test that wrote one ended
@@ -275,23 +297,53 @@ serve_loop(Owner, Sink) ->
             end
     end.
 
+%% Counts the calls that read the number of the active mutant from now on.
+%% The counter is one of the runtime, so it counts in every process.
+count_mutant_reads() ->
+    case code:ensure_loaded(metamon_schema_ffi) of
+        {module, Module} ->
+            case erlang:function_exported(Module, added_by_metamon, 0) of
+                true ->
+                    erlang:trace_pattern({Module, active, 0}, true, [call_count]),
+                    {counted, Module};
+                false ->
+                    none
+            end;
+        _ ->
+            none
+    end.
+
+%% The number of calls since `count_mutant_reads/0`, which stops the count.
+mutant_reads(none) ->
+    0;
+mutant_reads({counted, Module}) ->
+    {call_count, Calls} = erlang:trace_info({Module, active, 0}, call_count),
+    erlang:trace_pattern({Module, active, 0}, false, [call_count]),
+    Calls.
+
 %% The fields of the answer for Specs after `clean` or `spent`, or dirty.
-%% Memory says whether a test so far took much memory.
-serve_each([], _, Memory) ->
-    {Memory, [<<"0">>]};
-serve_each([Spec | Rest], Sink, Memory) ->
+%% Left says whether a test so far left the runtime slower or with another
+%% atom.
+serve_each([], _, Left) ->
+    {Left, [<<"0">>]};
+serve_each([Spec | Rest], Sink, Left) ->
     {M, F, Limit} = parse_spec(binary_to_list(Spec)),
+    Atoms = erlang:system_info(atom_count),
     {Status, Effect} = watch_reason(M, F, Limit, Sink),
     After = case {Status, grew_large()} of
         {{fail, killed}, _} -> spent;
         {_, true} -> spent;
-        _ -> Memory
+        _ ->
+            case erlang:system_info(atom_count) of
+                Atoms -> Left;
+                _ -> spent
+            end
     end,
     case Status of
         _ when Effect =/= closed, Effect =/= getenv -> dirty;
+        timeout -> dirty;
         pass -> serve_each(Rest, Sink, After);
-        {fail, _} -> {After, [<<"10">>, Spec]};
-        timeout -> {After, [<<"11">>, Spec]}
+        {fail, _} -> {After, [<<"10">>, Spec]}
     end.
 
 %% Whether the runtime reported a process with a large heap since the last
@@ -448,7 +500,7 @@ trace_effects() ->
      || {M, _} <- code:all_loaded(),
         case Own of
             %% C code of a package can do anything.
-            #{M := _} -> proplists:is_defined(on_load, M:module_info(attributes));
+            #{M := _} -> native(M);
             _ -> not lists:member(M, ?PURE)
         end],
     %% A module with mutants built in reads the number of the active one from
@@ -463,6 +515,17 @@ trace_effects() ->
      || code:ensure_loaded(crypto) =:= {module, crypto},
         {F, A} <- crypto:module_info(exports), not lists:member(F, ?PURE_CRYPTO)],
     ok.
+
+%% Whether the loaded module M has functions written in C. The runtime
+%% drops the `on_load` attribute of a module, so the functions tell.
+%% Exported for its test.
+native(M) ->
+    try M:module_info(nifs) of
+        Functions -> Functions =/= []
+    catch
+        %% A runtime that does not list them.
+        error:_ -> false
+    end.
 
 %% The copies of a mutation run can hold `metamon_schema_ffi`, which reads the
 %% number of the active mutant from the environment on its first call. That
