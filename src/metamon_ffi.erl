@@ -16,6 +16,8 @@
     capture_panic/1,
     plain_arguments/0,
     parallel_map/2,
+    parallel_queue/3,
+    resident_run/7,
     monotonic_milliseconds/0,
     find_executable/1,
     run_command/4,
@@ -136,6 +138,42 @@ parallel_map(Items, Fun) ->
             end || Item <- Items],
     [receive {Ref, Result} -> Result end || Ref <- Refs].
 
+%% Apply Fun to a worker and an item for every item and return {ok, Values}
+%% in the order of the items. Each worker runs in a process of its own and
+%% takes the next item that no worker has taken, so a worker with slow items
+%% takes fewer of them. Fun returns {ok, Value} or {error, Reason}. After an
+%% error no worker takes another item, and the first error in the order of
+%% the items is returned.
+parallel_queue(Workers, Items, Fun) ->
+    Table = list_to_tuple(Items),
+    Next = atomics:new(1, []),
+    Parent = self(),
+    Refs = [begin
+                Ref = make_ref(),
+                spawn_link(fun() -> Parent ! {Ref, take(Worker, Table, Next, Fun, [])} end),
+                Ref
+            end || Worker <- Workers],
+    Taken = lists:append([receive {Ref, Results} -> Results end || Ref <- Refs]),
+    Results = [Result || {_, Result} <- lists:keysort(1, Taken)],
+    case [Error || {error, _} = Error <- Results] of
+        [Error | _] -> Error;
+        [] -> {ok, [Value || {ok, Value} <- Results]}
+    end.
+
+take(Worker, Table, Next, Fun, Taken) ->
+    Size = tuple_size(Table),
+    case atomics:add_get(Next, 1, 1) of
+        Index when Index =< Size ->
+            Result = Fun(Worker, element(Index, Table)),
+            case Result of
+                {error, _} -> atomics:put(Next, 1, Size);
+                _ -> ok
+            end,
+            take(Worker, Table, Next, Fun, [{Index, Result} | Taken]);
+        _ ->
+            Taken
+    end.
+
 monotonic_milliseconds() ->
     erlang:monotonic_time(millisecond).
 
@@ -198,6 +236,150 @@ keep_tail(Port, Head, Tail, Data, Dropped) ->
         _ ->
             collect_output(Port, Head, Joined, Dropped)
     end.
+
+%% Run Tests, each "module:function:milliseconds", with mutant Number active
+%% in the resident runtime of Directory and return {ok, {Status, Output}} as
+%% `metamon_tests:run/0` would give them in a fresh runtime: 0, or 10 or 11
+%% with the test that stopped the run on a line. `metamon_tests:serve/0`
+%% describes the runtime. The calling process starts it with Executable,
+%% Arguments and Environment on the first call and keeps it, by Directory,
+%% until the process ends.
+%%
+%% {error, nil} says that a fresh runtime could answer differently, so the
+%% caller has to start one: the resident runtime did not start, it ended, or
+%% a test did more in it than compute. Such a test leaves the runtime in a
+%% state that a fresh one does not have, so it ends and the next call starts
+%% another. It also ends, after its answer, when a test took much memory. A
+%% run that takes more than Seconds is stopped and gives 124, the status of
+%% `timeout`.
+resident_run(Executable, Arguments, Directory, Environment, Number, Tests, Seconds) ->
+    Key = {metamon_resident, Directory},
+    case resident(Key, Executable, Arguments, Directory, Environment) of
+        {ok, Port, OsPid} ->
+            Id = integer_to_binary(erlang:unique_integer([positive])),
+            Request = lists:join(<<" ">>, [Id, integer_to_binary(Number) | Tests]),
+            Deadline = erlang:monotonic_time(millisecond) + Seconds * 1000,
+            try port_command(Port, [Request, <<"\n">>]) of
+                true ->
+                    resident_answer(Key, Port, OsPid,
+                                    resident_reply(Port, Id, Deadline))
+            catch
+                error:badarg ->
+                    resident_end(Key, Port, undefined),
+                    {error, nil}
+            end;
+        error ->
+            {error, nil}
+    end.
+
+resident_answer(_, _, _, {reply, [<<"clean">> | Fields]}) ->
+    resident_status(Fields);
+%% The runtime halts after an answer that says it took much memory.
+resident_answer(Key, Port, _, {reply, [<<"spent">> | Fields]}) ->
+    resident_end(Key, Port, undefined),
+    resident_status(Fields);
+resident_answer(Key, Port, OsPid, timeout) ->
+    resident_end(Key, Port, OsPid),
+    {ok, {124, <<>>}};
+%% The runtime halts after it says that a test did more than compute.
+resident_answer(Key, Port, _, {reply, [<<"dirty">> | _]}) ->
+    resident_end(Key, Port, undefined),
+    {error, nil};
+resident_answer(Key, Port, _, ended) ->
+    resident_end(Key, Port, undefined),
+    {error, nil};
+resident_answer(Key, Port, OsPid, _) ->
+    resident_end(Key, Port, OsPid),
+    {error, nil}.
+
+resident_status([<<"0">>]) ->
+    {ok, {0, <<>>}};
+resident_status([Status, Spec]) ->
+    {ok, {binary_to_integer(Status), <<Spec/binary, "\n">>}}.
+
+%% Milliseconds a resident runtime may take to start, as long as a test run
+%% gets to start a fresh one.
+-define(RESIDENT_START, 30000).
+
+%% The resident runtime of this process under Key, started when there is
+%% none. A runtime that does not start is not tried again.
+resident(Key, Executable, Arguments, Directory, Environment) ->
+    case get(Key) of
+        {Port, OsPid} ->
+            {ok, Port, OsPid};
+        unavailable ->
+            error;
+        undefined ->
+            case os:find_executable(unicode:characters_to_list(Executable)) of
+                false ->
+                    put(Key, unavailable),
+                    error;
+                Path ->
+                    Port = open_port(
+                        {spawn_executable, Path},
+                        [{args, [unicode:characters_to_list(A) || A <- Arguments]},
+                         {cd, unicode:characters_to_list(Directory)},
+                         {env, [{unicode:characters_to_list(Name), unicode:characters_to_list(Value)}
+                                || {Name, Value} <- Environment]},
+                         exit_status, stderr_to_stdout, binary, hide, use_stdio,
+                         {line, 65536}]
+                    ),
+                    OsPid = case erlang:port_info(Port, os_pid) of
+                        {os_pid, Pid} -> Pid;
+                        undefined -> undefined
+                    end,
+                    Deadline = erlang:monotonic_time(millisecond) + ?RESIDENT_START,
+                    case resident_reply(Port, <<"ready">>, Deadline) of
+                        {reply, [<<"clean">>]} ->
+                            put(Key, {Port, OsPid}),
+                            {ok, Port, OsPid};
+                        ended ->
+                            resident_end(Key, Port, undefined),
+                            put(Key, unavailable),
+                            error;
+                        _ ->
+                            resident_end(Key, Port, OsPid),
+                            put(Key, unavailable),
+                            error
+                    end
+            end
+    end.
+
+%% The fields after Id on the line that the resident runtime writes for it.
+%% Everything else the runtime and its tests print is thrown away.
+resident_reply(Port, Id, Deadline) ->
+    Prefix = <<"metamon-resident ", Id/binary, " ">>,
+    Size = byte_size(Prefix),
+    receive
+        {Port, {data, {eol, <<Prefix:Size/binary, Rest/binary>>}}} ->
+            {reply, binary:split(Rest, <<" ">>, [global, trim_all])};
+        {Port, {data, _}} ->
+            resident_reply(Port, Id, Deadline);
+        {Port, {exit_status, _}} ->
+            ended
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+        timeout
+    end.
+
+%% Forget the resident runtime under Key and close its port, which makes it
+%% halt. With OsPid it is killed first, in case a test keeps it from halting.
+resident_end(Key, Port, OsPid) ->
+    erase(Key),
+    case {OsPid, os:find_executable("kill")} of
+        {undefined, _} -> ok;
+        {_, false} -> ok;
+        {_, Kill} ->
+            Killer = open_port({spawn_executable, Kill},
+                               [{args, ["-9", integer_to_list(OsPid)]},
+                                exit_status, stderr_to_stdout, hide]),
+            receive {Killer, {exit_status, _}} -> ok end,
+            flush_port(Killer)
+    end,
+    try port_close(Port) catch error:badarg -> true end,
+    flush_port(Port).
+
+flush_port(Port) ->
+    receive {Port, _} -> flush_port(Port) after 0 -> ok end.
 
 %% Run Executable with Arguments in the current directory, writing to the
 %% standard output and error of this process as it goes, and return

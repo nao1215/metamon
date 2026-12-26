@@ -8,13 +8,14 @@
 %% `run/0` runs only the tests given, fastest first, and stops at the first
 %% that fails, so that a mutant does not wait for the whole suite. Both run
 %% in a fresh `erl` started in the project, with the paths of its built
-%% packages.
+%% packages. `serve/0` runs tests as `run/0` does, for one mutant after
+%% another, in a runtime that stays.
 %%
 %% A test is an exported function of a test module whose name ends in
 %% `_test` and that takes no arguments, as eunit finds it. A generator
 %% (`_test_`) is not run here; `gleam test` still runs it.
 
--export([map/0, run/0]).
+-export([map/0, run/0, serve/0]).
 
 %% Plain arguments: the file to write, the package, this share and the
 %% number of shares, the modules to measure, `--` and the test modules. A
@@ -180,6 +181,130 @@ parse_spec(Spec) ->
     [M, F, Limit] = string:split(Spec, ":", all),
     {list_to_atom(M), list_to_atom(F), list_to_integer(Limit)}.
 
+%% Words of heap, 32 MiB on a 64-bit runtime, past which a process counts as
+%% one that took much memory. A process that grew to twice as much before it
+%% ended did not slow the tests after it.
+-define(LARGE_HEAP, 4194304).
+
+%% Plain argument: the package. Runs the tests of one request after another
+%% in this runtime, so that a mutant built into the modules does not wait for
+%% a runtime to start. A request is a line on standard input,
+%% "id number spec spec ...": the number of the active mutant and the tests
+%% as `run/0` takes them. The answer is a line on standard output,
+%% "metamon-resident id clean 0" when every test passed and
+%% "metamon-resident id clean status spec" for the first test that failed
+%% (10) or ran past its milliseconds (11). The first line is
+%% "metamon-resident ready clean".
+%%
+%% Every test is watched as `map/0` watches it. A test that did more than
+%% compute and read environment variables may have left something behind
+%% that the tests of a fresh runtime would not find, so the answer is
+%% "metamon-resident id dirty" and the runtime halts.
+%%
+%% A process that the runtime stops for the memory it takes slows the tests
+%% after it: the same test then took about twice as long, which is enough to
+%% run past its milliseconds. So after a test whose process was killed, or
+%% in which a process grew past `?LARGE_HEAP`, the answer says "spent" in
+%% place of "clean" and the runtime halts. The answer itself counts, since no
+%% such test ran before it. The runtime also halts when its input ends.
+serve() ->
+    %% With `-noinput` nothing else reads the input.
+    Port = open_port({fd, 0, 1}, [binary, {line, 65536}, eof]),
+    Owner = self(),
+    %% Without the process that runs the tests no answer would come.
+    Runner = spawn_link(fun() ->
+        try serve_start(Owner)
+        catch
+            Class:Reason:Stacktrace ->
+                io:format(standard_error, "~p~n", [{Class, Reason, Stacktrace}]),
+                erlang:halt(2)
+        end
+    end),
+    serve_io(Port, Runner, []).
+
+%% Passes each line of the input to Runner and writes its answers.
+serve_io(Port, Runner, Partial) ->
+    receive
+        {Port, {data, {noeol, Chunk}}} ->
+            serve_io(Port, Runner, [Chunk | Partial]);
+        {Port, {data, {eol, Chunk}}} ->
+            Runner ! {request, iolist_to_binary(lists:reverse([Chunk | Partial]))},
+            serve_io(Port, Runner, []);
+        {Port, eof} ->
+            erlang:halt(0);
+        {answer, Fields, Then} ->
+            %% On a line of its own, whatever a test wrote before it.
+            port_command(Port, [<<"\nmetamon-resident ">>,
+                                lists:join(<<" ">>, Fields), <<"\n">>]),
+            case Then of
+                halt -> erlang:halt(0);
+                continue -> serve_io(Port, Runner, Partial)
+            end
+    end.
+
+serve_start(Owner) ->
+    [Package] = init:get_plain_arguments(),
+    {ok, _} = application:ensure_all_started(list_to_atom(Package)),
+    read_active_mutant(),
+    trace_effects(),
+    %% A module with mutants built in reads the number of the active one on
+    %% every mutated expression, and a traced call would slow each of them.
+    %% Reading a term leaves nothing behind, and a test that wrote one ended
+    %% the runtime, so every term here is one that a fresh runtime has too.
+    erlang:trace_pattern({persistent_term, get, 2}, false, []),
+    erlang:system_monitor(self(), [{large_heap, ?LARGE_HEAP}]),
+    Owner ! {answer, [<<"ready">>, <<"clean">>], continue},
+    serve_loop(Owner, null_group_leader()).
+
+serve_loop(Owner, Sink) ->
+    receive
+        {request, Line} ->
+            [Id, Number | Specs] = binary:split(Line, <<" ">>, [global, trim_all]),
+            set_active_mutant(binary_to_list(Number)),
+            case serve_each(Specs, Sink, clean) of
+                dirty ->
+                    Owner ! {answer, [Id, <<"dirty">>], halt},
+                    %% Nothing more runs here.
+                    receive after infinity -> ok end;
+                {clean, Fields} ->
+                    Owner ! {answer, [Id, <<"clean">> | Fields], continue},
+                    serve_loop(Owner, Sink);
+                {spent, Fields} ->
+                    Owner ! {answer, [Id, <<"spent">> | Fields], halt},
+                    receive after infinity -> ok end
+            end
+    end.
+
+%% The fields of the answer for Specs after `clean` or `spent`, or dirty.
+%% Memory says whether a test so far took much memory.
+serve_each([], _, Memory) ->
+    {Memory, [<<"0">>]};
+serve_each([Spec | Rest], Sink, Memory) ->
+    {M, F, Limit} = parse_spec(binary_to_list(Spec)),
+    {Status, Effect} = watch_reason(M, F, Limit, Sink),
+    After = case {Status, grew_large()} of
+        {{fail, killed}, _} -> spent;
+        {_, true} -> spent;
+        _ -> Memory
+    end,
+    case Status of
+        _ when Effect =/= closed, Effect =/= getenv -> dirty;
+        pass -> serve_each(Rest, Sink, After);
+        {fail, _} -> {After, [<<"10">>, Spec]};
+        timeout -> {After, [<<"11">>, Spec]}
+    end.
+
+%% Whether the runtime reported a process with a large heap since the last
+%% call.
+grew_large() ->
+    receive
+        {monitor, _, large_heap, _} ->
+            grew_large(),
+            true
+    after 0 ->
+        false
+    end.
+
 %% Every exported `_test` function of arity 0 of each module, in the order
 %% the module exports them.
 tests(Modules) ->
@@ -201,6 +326,14 @@ run_one(M, F, Limit, Sink) ->
 
 %% The process of the test calls Prepare before the test.
 run_one(M, F, Limit, Sink, Prepare) ->
+    case run_reason(M, F, Limit, Sink, Prepare) of
+        {fail, _} -> fail;
+        Status -> Status
+    end.
+
+%% As `run_one/5`, with the reason the process of a failed test ended for:
+%% pass, {fail, Reason} or timeout.
+run_reason(M, F, Limit, Sink, Prepare) ->
     {Pid, Ref} = spawn_monitor(fun() ->
         group_leader(Sink, self()),
         Prepare(),
@@ -209,7 +342,7 @@ run_one(M, F, Limit, Sink, Prepare) ->
     end),
     receive
         {'DOWN', Ref, process, Pid, normal} -> pass;
-        {'DOWN', Ref, process, Pid, _} -> fail
+        {'DOWN', Ref, process, Pid, Reason} -> {fail, Reason}
     after Limit ->
         erlang:demonitor(Ref, [flush]),
         exit(Pid, kill),
@@ -224,8 +357,15 @@ run_one(M, F, Limit, Sink, Prepare) ->
 %% open    it could read or change something outside its own process, or got
 %%         a value that differs between runs
 watch_one(M, F, Limit, Sink) ->
+    case watch_reason(M, F, Limit, Sink) of
+        {{fail, _}, Effect} -> {fail, Effect};
+        Watched -> Watched
+    end.
+
+%% As `watch_one/4`, with the result of `run_reason/5`.
+watch_reason(M, F, Limit, Sink) ->
     Watcher = spawn_link(fun() -> watch(Sink, closed) end),
-    Status = run_one(M, F, Limit, Sink, fun() ->
+    Status = run_reason(M, F, Limit, Sink, fun() ->
         erlang:trace(self(), true, [call, send, procs, {tracer, Watcher}])
     end),
     Ref = erlang:trace_delivered(all),
@@ -337,6 +477,22 @@ read_active_mutant() ->
                 false -> ok
             end;
         _ -> ok
+    end.
+
+%% Makes Number the active mutant for the tests that run from now on, as a
+%% fresh runtime started with it in the environment has it.
+set_active_mutant(Number) ->
+    os:putenv("METAMON_SCHEMA_ACTIVE", Number),
+    case code:ensure_loaded(metamon_schema_ffi) of
+        {module, Module} ->
+            case erlang:function_exported(Module, added_by_metamon, 0) of
+                true ->
+                    persistent_term:put(metamon_schema_active, list_to_integer(Number));
+                false ->
+                    ok
+            end;
+        _ ->
+            ok
     end.
 
 %% An IO server that accepts every write and has nothing to read.

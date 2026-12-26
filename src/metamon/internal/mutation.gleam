@@ -17,6 +17,7 @@ import gleam/set.{type Set}
 import gleam/string
 import metamon/internal/local_paths
 import metamon/internal/mutant.{type Mutant}
+import metamon/internal/process_state
 import metamon/internal/schema
 import metamon/internal/test_map.{type Deciding, type TestCase, type TestMap}
 import simplifile
@@ -466,6 +467,80 @@ fn run(
   files: List(String),
   shard: Shard,
 ) -> Result(Int, MutationError) {
+  use ran <- result.try(run_all(workers, exclude, files, shard, Resident))
+  let rows = list.map(ran.decisions, fn(decision) { decision.row })
+  use _ <- result.map(
+    write_results(Results(files: ran.files, excluded: exclude, shard:, rows:)),
+  )
+  case ran.dots {
+    True -> list.each(survivor_lines(rows), io.println)
+    False -> Nil
+  }
+  list.map(ran.decisions, fn(decision) { decision.evidence })
+  |> evidence_line
+  |> io.println
+  io.println(summary_line(rows))
+  0
+}
+
+/// One mutant of a run: its row, which tests gave it its status and every
+/// run of tests that led there, in order. With `Both`, `compared` holds the
+/// same runs done the resident way, and is empty for a mutant that is
+/// compiled alone.
+pub type Decision {
+  Decision(
+    row: Row,
+    evidence: Evidence,
+    runs: List(TestRun),
+    compared: List(TestRun),
+  )
+}
+
+/// One run of tests for a mutant, short of the whole suite: the tests as
+/// `metamon_tests:run/0` takes them, its exit status, the test that stopped
+/// it or an empty string, and whether a resident runtime gave the answer.
+pub type TestRun {
+  TestRun(tests: List(String), status: Int, stopped: String, resident: Bool)
+}
+
+/// The chosen modules of a run, whether its progress was drawn as dots, and
+/// its mutants, sorted as the results file has them.
+type Outcome {
+  Outcome(files: List(String), dots: Bool, decisions: List(Decision))
+}
+
+/// Where the tests of a built-in mutant run.
+pub type Way {
+  /// In the resident runtime of the copy where they can, as `run` has it.
+  Resident
+  /// In a fresh runtime for every run of tests.
+  Fresh
+  /// Both ways, one after the other. The fresh run decides, and
+  /// `Decision.compared` holds the same run done the resident way. For the
+  /// test that the two ways give the same answers.
+  Both
+}
+
+/// Runs the mutants as `run` does, with their tests run the given `way`, and
+/// returns what decided each, without writing the results.
+pub fn run_traced(
+  workers workers: Int,
+  exclude exclude: List(String),
+  files files: List(String),
+  shard shard: Shard,
+  way way: Way,
+) -> Result(List(Decision), MutationError) {
+  run_all(workers, exclude, files, shard, way)
+  |> result.map(fn(ran) { ran.decisions })
+}
+
+fn run_all(
+  workers: Int,
+  exclude: List(String),
+  files: List(String),
+  shard: Shard,
+  way: Way,
+) -> Result(Outcome, MutationError) {
   use #(files, sources, mutants) <- result.try(mutants_to_run(
     exclude,
     files,
@@ -506,6 +581,7 @@ fn run(
       mapping:,
       built:,
       dots: progress_start(),
+      way:,
     )
   let ran = run_mutants(projects, numbered, sources, runner)
   // The row of marks is closed before anything else is printed, an error
@@ -514,81 +590,50 @@ fn run(
     True -> progress_end()
     False -> Nil
   }
-  use #(rows, evidence) <- result.try(ran)
-  use _ <- result.try(delete_if_present(work_root))
-  use _ <- result.map(
-    write_results(Results(files:, excluded: exclude, shard:, rows:)),
-  )
-  case runner.dots {
-    True -> list.each(survivor_lines(rows), io.println)
-    False -> Nil
-  }
-  io.println(evidence_line(evidence))
-  io.println(summary_line(rows))
-  0
+  use decisions <- result.try(ran)
+  use _ <- result.map(delete_if_present(work_root))
+  Outcome(files:, dots: runner.dots, decisions:)
 }
 
-/// Runs a share of `mutants` in each of `projects` at the same time and
-/// returns the rows of them all, sorted, and what decided each.
+/// Runs `mutants` in `projects` and returns what decided each, sorted as
+/// the results file has them. Every copy runs in a process of its own and
+/// takes the next mutant that no copy has taken. First come the mutants
+/// built into the copies, which need no compiling. For the others every copy
+/// then gets the sources without the built-in mutants and loses the added
+/// Erlang module, and each of them is compiled alone.
 fn run_mutants(
   projects: List(String),
   mutants: List(#(Int, Mutant)),
   sources: Dict(String, String),
   runner: Runner,
-) -> Result(#(List(Row), List(Evidence)), MutationError) {
-  let workers = list.length(projects)
-  list.index_map(projects, fn(project, worker) { #(worker, project) })
-  |> parallel_map(fn(pair) {
-    let #(worker, project) = pair
-    run_share(
-      project,
-      share(mutants, of: workers, for: worker),
-      sources,
-      runner,
-    )
-  })
-  |> result.all
-  |> result.map(fn(ran) {
-    let #(rows, evidence) = list.unzip(list.flatten(ran))
-    #(sort_rows(rows), evidence)
-  })
-}
-
-/// Runs the mutants of one worker in its copy: first those built into the
-/// copy, which need no compiling, then the others, one module change at a
-/// time, in the sources without the built-in mutants and without the added
-/// Erlang module.
-fn run_share(
-  project: String,
-  mutants: List(#(Int, Mutant)),
-  sources: Dict(String, String),
-  runner: Runner,
-) -> Result(List(#(Row, Evidence)), MutationError) {
+) -> Result(List(Decision), MutationError) {
   let #(together, alone) =
     list.partition(mutants, fn(pair) { set.contains(runner.built, pair.0) })
   use first <- result.try(
-    list.try_map(together, fn(pair) {
+    parallel_queue(projects, together, fn(project, pair) {
       Ok(run_built_in(project, pair.0, pair.1, runner))
     }),
   )
   use _ <- result.try(case set.is_empty(runner.built), alone {
     True, _ | _, [] -> Ok(Nil)
     False, _ ->
-      write_sources(project, sources)
-      |> result.try(fn(_) { remove_schema_module([project]) })
+      list.try_each(projects, write_sources(_, sources))
+      |> result.try(fn(_) { remove_schema_module(projects) })
   })
   use second <- result.map(
-    list.try_map(alone, fn(pair) {
+    parallel_queue(projects, alone, fn(project, pair) {
       run_mutant(project, pair.1, sources, runner)
     }),
   )
   list.append(first, second)
+  |> list.sort(fn(left, right) { compare_rows(left.row, right.row) })
 }
 
 /// What every mutant of a run shares: the timeout command, the milliseconds
 /// the whole suite took without a mutant and the seconds it may take with
 /// one, the tests each line runs, the numbers of the mutants built into the
-/// copies, and whether the progress is drawn as dots.
+/// copies, whether the progress is drawn as dots, and where the tests of a
+/// built-in mutant run.
 type Runner {
   Runner(
     timeout_command: String,
@@ -597,12 +642,20 @@ type Runner {
     mapping: Option(Mapping),
     built: Set(Int),
     dots: Bool,
+    way: Way,
   )
 }
 
-/// The tests that reach each line, and how to run some of them in a copy.
+/// The tests that reach each line, those of them that are open, and how to
+/// run some of them in a copy.
 type Mapping {
-  Mapping(erl: String, package: String, paths: List(String), map: TestMap)
+  Mapping(
+    erl: String,
+    package: String,
+    paths: List(String),
+    map: TestMap,
+    open: Set(TestCase),
+  )
 }
 
 /// Which tests gave a mutant its status.
@@ -677,7 +730,8 @@ fn map_tests(
       })
       |> result.all,
     )
-    Mapping(..mapping, map: test_map.parse(string.concat(texts)))
+    let map = test_map.parse(string.concat(texts))
+    Mapping(..mapping, map:, open: set.from_list(test_map.open_tests(map)))
   }
   case mapped {
     Ok(mapping) -> {
@@ -877,6 +931,7 @@ fn prepare_map(
       package:,
       paths: code_paths(packages),
       map: test_map.parse(""),
+      open: set.new(),
     ),
     list.append(measured, ["--", ..list.filter_map(tests, test_module)]),
   ))
@@ -1256,7 +1311,7 @@ fn run_mutant(
   mutant: Mutant,
   sources: Dict(String, String),
   runner: Runner,
-) -> Result(#(Row, Evidence), MutationError) {
+) -> Result(Decision, MutationError) {
   let path = project <> "/" <> mutant.file
   let applied = {
     use original <- result.try(dict.get(sources, mutant.file))
@@ -1265,8 +1320,8 @@ fn run_mutant(
   }
   // A copy whose module cannot be written or restored would run every later
   // mutant of this worker against the wrong source, so the run stops.
-  use #(status, evidence) <- result.map(case applied {
-    Error(Nil) -> Ok(#(CompileError, ByCovering))
+  use #(status, evidence, runs) <- result.map(case applied {
+    Error(Nil) -> Ok(#(CompileError, ByCovering, #([], [])))
     Ok(#(original, mutated)) -> {
       use _ <- result.try(write_file(path, mutated))
       let decided = mutant_status(project, mutant, runner, None)
@@ -1274,7 +1329,7 @@ fn run_mutant(
       decided
     }
   })
-  report(mutant, status, evidence, runner)
+  report(mutant, status, evidence, runs, runner)
 }
 
 /// Runs the tests of a mutant that is built into `project` under `number`.
@@ -1284,9 +1339,10 @@ fn run_built_in(
   number: Int,
   mutant: Mutant,
   runner: Runner,
-) -> #(Row, Evidence) {
-  let #(status, evidence) = mutant_status(project, mutant, runner, Some(number))
-  report(mutant, status, evidence, runner)
+) -> Decision {
+  let #(status, evidence, runs) =
+    mutant_status(project, mutant, runner, Some(number))
+  report(mutant, status, evidence, runs, runner)
 }
 
 /// Prints the progress of one mutant and makes its row.
@@ -1294,8 +1350,9 @@ fn report(
   mutant: Mutant,
   status: Status,
   evidence: Evidence,
+  runs: #(List(TestRun), List(TestRun)),
   runner: Runner,
-) -> #(Row, Evidence) {
+) -> Decision {
   let row =
     Row(
       file: mutant.file,
@@ -1310,18 +1367,20 @@ fn report(
     True -> progress_mark(status_mark(status), status_color(status))
     False -> io.println(row_line(row))
   }
-  #(row, evidence)
+  Decision(row:, evidence:, runs: runs.0, compared: runs.1)
 }
 
-/// The status of the mutant that `project` holds: the one written into its
-/// source when `active` is `None`, otherwise the built-in one with that
-/// number, which each test run gets in its environment.
+/// The status of the mutant that `project` holds, with the runs of tests
+/// that led to it and those runs done the resident way for `Both`: the
+/// mutant written into its source when `active` is `None`, otherwise the
+/// built-in one with that number, which each test run gets in its
+/// environment.
 fn mutant_status(
   project: String,
   mutant: Mutant,
   runner: Runner,
   active: Option(Int),
-) -> #(Status, Evidence) {
+) -> #(Status, Evidence, #(List(TestRun), List(TestRun))) {
   let Runner(timeout_command:, clean:, timeout:, mapping:, ..) = runner
   let environment = case active {
     Some(number) -> [#(schema.variable, int.to_string(number))]
@@ -1333,51 +1392,115 @@ fn mutant_status(
     })
   }
   case mapping {
-    None -> #(whole(), BySuite)
+    None -> #(whole(), BySuite, #([], []))
     Some(mapping) -> {
       let module = module_name(mutant.file, in: "src/")
       let covering = test_map.covering(mapping.map, module, mutant.line)
       let deciding =
         test_map.deciding(mapping.map, module, mutant.function_lines, covering)
-      decide(
-        covering,
-        deciding,
-        clean:,
-        timeout:,
-        started: monotonic_milliseconds(),
-        actions: Actions(
-          build: fn() {
-            // Every copy was compiled with its built-in mutants.
-            use <- bool.guard(option.is_some(active), Ok(Nil))
-            case gleam_in(project, "build", timeout_command, timeout, []) {
-              Ok(#(0, _)) -> Ok(Nil)
-              Ok(#(124, _)) | Ok(#(137, _)) -> Error(TimedOut)
-              _ -> Error(CompileError)
-            }
-          },
-          run: run_tests(
-            project,
-            mapping,
-            _,
-            #(timeout_command, timeout),
-            environment,
+      let limit = #(timeout_command, timeout)
+      let #(status, evidence) =
+        decide(
+          covering,
+          deciding,
+          clean:,
+          timeout:,
+          started: monotonic_milliseconds(),
+          actions: Actions(
+            build: fn() {
+              // Every copy was compiled with its built-in mutants.
+              use <- bool.guard(option.is_some(active), Ok(Nil))
+              case gleam_in(project, "build", timeout_command, timeout, []) {
+                Ok(#(0, _)) -> Ok(Nil)
+                Ok(#(124, _)) | Ok(#(137, _)) -> Error(TimedOut)
+                _ -> Error(CompileError)
+              }
+            },
+            run: run_noted(project, mapping, _, limit, #(active, runner.way)),
+            run_long: fn(test_case) {
+              let #(argument, seconds) = test_map.endless_run(test_case)
+              run_metamon_tests(
+                project,
+                mapping,
+                [argument],
+                #(timeout_command, seconds),
+                environment,
+              )
+            },
+            whole:,
+            now: monotonic_milliseconds,
           ),
-          run_long: fn(test_case) {
-            let #(argument, seconds) = test_map.endless_run(test_case)
-            run_metamon_tests(
-              project,
-              mapping,
-              [argument],
-              #(timeout_command, seconds),
-              environment,
-            )
-          },
-          whole:,
-          now: monotonic_milliseconds,
-        ),
-      )
+        )
+      #(status, evidence, #(noted_runs(runs_key), noted_runs(compared_key)))
     }
   }
+}
+
+/// Runs `tests` for the mutant that `project` holds and keeps the run for
+/// `noted_runs`. `active` holds the number of a built-in mutant and where
+/// its tests run. Any other mutant gets a fresh runtime.
+fn run_noted(
+  project: String,
+  mapping: Mapping,
+  tests: List(TestCase),
+  limit: #(String, Int),
+  active: #(Option(Int), Way),
+) -> Ran {
+  let fresh = fn(environment) {
+    let ran = run_tests(project, mapping, tests, limit, environment)
+    note_run(runs_key, tests, ran, False)
+    ran
+  }
+  let resident = fn(number, key) {
+    let #(ran, resident) =
+      run_built_in_tests(project, mapping, tests, limit, number)
+    note_run(key, tests, ran, resident)
+    ran
+  }
+  let numbered = fn(number) { [#(schema.variable, int.to_string(number))] }
+  case active {
+    #(None, _) -> fresh([])
+    #(Some(number), Fresh) -> fresh(numbered(number))
+    #(Some(number), Resident) -> resident(number, runs_key)
+    #(Some(number), Both) -> {
+      let ran = fresh(numbered(number))
+      let _ = resident(number, compared_key)
+      ran
+    }
+  }
+}
+
+/// The key of the runs of tests of the mutant that this process decides.
+const runs_key: String = "metamon_mutation_runs"
+
+/// The key of those runs done the resident way.
+const compared_key: String = "metamon_mutation_compared"
+
+/// Keeps one run of `tests` under `key` for `noted_runs`.
+fn note_run(
+  key: String,
+  tests: List(TestCase),
+  ran: Ran,
+  resident: Bool,
+) -> Nil {
+  let #(status, output) = result.unwrap(ran, #(-1, ""))
+  let stopped =
+    failed_test(output, tests)
+    |> option.map(fn(test_case) {
+      test_case.module <> ":" <> test_case.function
+    })
+    |> option.unwrap("")
+  let run =
+    TestRun(tests: test_map.run_arguments(tests), status:, stopped:, resident:)
+  process_state.put(key, [run, ..process_state.read(key, or: [])])
+}
+
+/// The runs that `note_run` kept in this process under `key`, in order,
+/// which it forgets.
+fn noted_runs(key: String) -> List(TestRun) {
+  let runs = process_state.read(key, or: [])
+  process_state.erase(key)
+  list.reverse(runs)
 }
 
 /// The exit status and the output of `metamon_tests:run/0`.
@@ -1574,6 +1697,58 @@ fn run_tests(
   }
 }
 
+/// Runs `tests` for the built-in mutant `number` and says whether the
+/// resident runtime of `project` gave the answer. The tests run in order
+/// until one fails, and a test that is not open leaves nothing behind for
+/// the tests after it. So those before the first open test run in the
+/// resident runtime, and when they pass, the others run in a fresh one as
+/// `run_tests` runs them. When the resident runtime cannot answer for a
+/// fresh one, `run_tests` runs them all.
+fn run_built_in_tests(
+  project: String,
+  mapping: Mapping,
+  tests: List(TestCase),
+  limit: #(String, Int),
+  number: Int,
+) -> #(Ran, Bool) {
+  let active = [#(schema.variable, int.to_string(number))]
+  let seconds = int.min(test_map.run_timeout(tests), limit.1)
+  let #(closed, others) =
+    list.split_while(tests, fn(test_case) {
+      !set.contains(mapping.open, test_case)
+    })
+  let fresh = fn() { run_tests(project, mapping, tests, limit, active) }
+  use <- bool.lazy_guard(closed == [], fn() { #(fresh(), False) })
+  let answer =
+    resident_run(
+      mapping.erl,
+      list.flatten([
+        ["-noinput", "-pa", ..mapping.paths],
+        ["-eval", "metamon_tests:serve().", "-extra", mapping.package],
+      ]),
+      in: project,
+      with: schema.with_number([#("ERL_ZFLAGS", test_flags())]),
+      active: number,
+      tests: test_map.run_arguments(closed),
+      seconds:,
+    )
+  case answer, others {
+    Error(Nil), _ -> #(fresh(), False)
+    Ok(#(0, _)), [_, ..] -> #(
+      // As long as the run of them all may take.
+      run_metamon_tests(
+        project,
+        mapping,
+        test_map.run_arguments(others),
+        #(limit.0, seconds),
+        active,
+      ),
+      False,
+    )
+    Ok(stopped), _ -> #(Ok(stopped), True)
+  }
+}
+
 /// Calls `metamon_tests:run/0` with the package and `arguments` in a fresh
 /// `erl` in `project`, stopped by the timeout command after the seconds in
 /// `limit`. `environment` is added to the variables of the run.
@@ -1735,12 +1910,15 @@ pub fn classify_failure(output: String) -> Status {
 }
 
 fn sort_rows(rows: List(Row)) -> List(Row) {
-  list.sort(rows, fn(left, right) {
-    string.compare(left.file, right.file)
-    |> order.break_tie(with: int.compare(left.line, right.line))
-    |> order.break_tie(with: int.compare(left.column, right.column))
-    |> order.break_tie(with: string.compare(left.mutator, right.mutator))
-  })
+  list.sort(rows, compare_rows)
+}
+
+/// The order of the rows in a results file.
+fn compare_rows(left: Row, right: Row) -> order.Order {
+  string.compare(left.file, right.file)
+  |> order.break_tie(with: int.compare(left.line, right.line))
+  |> order.break_tie(with: int.compare(left.column, right.column))
+  |> order.break_tie(with: string.compare(left.mutator, right.mutator))
 }
 
 // Results --------------------------------------------------------------------
@@ -2458,6 +2636,45 @@ fn lcov_record(module: String, counts: List(Count)) -> String {
 @external(erlang, "metamon_ffi", "parallel_map")
 fn parallel_map(items: List(a), fun: fn(a) -> b) -> List(b) {
   list.map(items, fun)
+}
+
+/// Runs `run` on a worker and an item for every item and returns the
+/// values in the order of the items. Each worker is a process of its own
+/// that takes the next item no worker has taken, so a worker with slow
+/// items takes fewer of them. After an error no worker takes another item,
+/// and the first error in the order of the items comes back. Other targets
+/// run the items in turn with the first worker.
+@external(erlang, "metamon_ffi", "parallel_queue")
+pub fn parallel_queue(
+  workers: List(worker),
+  items: List(item),
+  run: fn(worker, item) -> Result(value, error),
+) -> Result(List(value), error) {
+  case workers {
+    [] -> Ok([])
+    [worker, ..] -> list.try_map(items, run(worker, _))
+  }
+}
+
+/// Runs `tests`, as `metamon_tests:run/0` takes them, with the built-in
+/// mutant `active` in the resident runtime of `project`, which this process
+/// starts with `executable`, `arguments` and `environment` when it has none.
+/// The answer is the exit status and the output of `metamon_tests:run/0`, or
+/// 124 after `seconds`. `Error(Nil)` means that a fresh runtime could
+/// answer differently: the resident one did not start, it ended, or a test
+/// did more in it than compute. Other targets have no resident runtime.
+@external(erlang, "metamon_ffi", "resident_run")
+fn resident_run(
+  executable: String,
+  arguments: List(String),
+  in project: String,
+  with environment: List(#(String, String)),
+  active number: Int,
+  tests tests: List(String),
+  seconds seconds: Int,
+) -> Result(#(Int, String), Nil) {
+  let _ = #(executable, arguments, project, environment, number, tests, seconds)
+  Error(Nil)
 }
 
 @external(erlang, "metamon_ffi", "monotonic_milliseconds")

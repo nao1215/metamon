@@ -585,6 +585,71 @@ fn on_erlang(run: fn() -> Nil) -> Nil {
   Nil
 }
 
+// Sharing the mutants among the workers --------------------------------------
+
+pub fn every_item_runs_once_and_the_values_keep_their_order_test() {
+  assert mutation.parallel_queue(["a", "b"], [1, 2, 3, 4, 5], fn(_, item) {
+      Ok(item * 2)
+    })
+    == Ok([2, 4, 6, 8, 10])
+  assert mutation.parallel_queue(["a", "b"], [], fn(_, item: Int) { Ok(item) })
+    == Ok([])
+  assert mutation.parallel_queue([], [1], fn(_: String, item) { Ok(item) })
+    == Ok([])
+}
+
+pub fn the_first_error_comes_back_test() {
+  assert mutation.parallel_queue(["a", "b"], [1, 2, 3, 4], fn(_, item) {
+      case item {
+        1 | 3 -> Ok(item)
+        _ -> Error(item)
+      }
+    })
+    == Error(2)
+}
+
+/// A worker that is busy with one item leaves the others to the free one.
+/// With every second item given to it beforehand it would run three.
+pub fn a_free_worker_takes_the_items_of_a_busy_one_test() {
+  use <- on_erlang
+  let assert Ok(workers) =
+    mutation.parallel_queue(["busy", "free"], [1, 2, 3, 4, 5, 6], fn(worker, _) {
+      case worker {
+        "busy" -> sleep(300)
+        _ -> Nil
+      }
+      Ok(worker)
+    })
+  assert list.count(workers, fn(worker) { worker == "busy" }) <= 1
+  assert list.length(workers) == 6
+}
+
+pub fn no_item_starts_after_an_error_test() {
+  use <- on_erlang
+  assert mutation.parallel_queue(["only"], [1, 2, 3], fn(_, item) {
+      case bump("no_item_starts_after_an_error") {
+        2 -> Error(item)
+        _ -> Ok(item)
+      }
+    })
+    == Error(2)
+  // The third item would have made this the fourth call.
+  assert bump("no_item_starts_after_an_error") == 3
+}
+
+@external(erlang, "mutation_test_ffi", "sleep")
+fn sleep(milliseconds: Int) -> Nil {
+  let _ = milliseconds
+  Nil
+}
+
+/// Adds one to a counter that all processes share and returns it.
+@external(erlang, "mutation_test_ffi", "bump")
+fn bump(name: String) -> Int {
+  let _ = name
+  0
+}
+
 // Running commands ----------------------------------------------------------
 
 pub fn long_output_keeps_its_start_and_end_test() {
