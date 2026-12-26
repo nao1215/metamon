@@ -33,7 +33,9 @@ pub const ffi_path: String = "src/metamon_schema_ffi.erl"
 /// test open.
 pub const ffi_source: String =
   "-module(metamon_schema_ffi).
--export([active/0]).
+-export([active/0, added_by_metamon/0]).
+
+added_by_metamon() -> true.
 
 active() ->
     case persistent_term:get(metamon_schema_active, undefined) of
@@ -93,19 +95,21 @@ type Context {
 }
 
 /// `source` with `mutants`, which were found in it, built in, each under its
-/// number. Three kinds are left out. A mutant that changes the whole
-/// expression of an `assert`, or a literal directly inside it, would change
-/// what a failed `assert` reports. An `&&` or `||` outside a guard whose
-/// mutant changes which operands belong together is not a change of one
-/// operator. A guard with a comment, or with a string and a line break,
-/// cannot be written on one line.
+/// number. Some mutants are left out, and `Embedded.offsets` holds the
+/// others. A mutant that changes the whole expression of an `assert`, or a
+/// literal directly inside it, would change what a failed `assert` reports.
+/// An `&&` or `||` outside a guard whose mutant changes which operands
+/// belong together is not a change of one operator. `reorders` and
+/// `operator_patch` say which other operators stay as they are, and
+/// `guard_patch` which guards. A module that has the prefix of the added
+/// names outside a comment is not built at all.
 pub fn embed(
   source source: String,
   mutants mutants: List(#(Int, Mutant)),
 ) -> Result(Embedded, Nil) {
   // A module that uses a name with the prefix of the added ones could clash
   // with them.
-  use <- bool.guard(string.contains(source, prefix), Error(Nil))
+  use <- bool.guard(names_added(source), Error(Nil))
   use parsed <- result.try(glance.module(source) |> result.replace_error(Nil))
   let bytes = bit_array.from_string(source)
   let context =
@@ -126,6 +130,17 @@ pub fn embed(
     source: body <> definitions(list.unique(operators)),
     offsets: list.flat_map(patches, fn(patch) { patch.offsets }),
   )
+}
+
+/// Whether `source` has the prefix of the added names outside a comment.
+fn names_added(source: String) -> Bool {
+  string.split(source, "\n")
+  |> list.any(fn(line) {
+    case string.split_once(line, "//") {
+      Ok(#(code, _)) -> string.contains(code, prefix)
+      Error(Nil) -> string.contains(line, prefix)
+    }
+  })
 }
 
 fn statement_patches(
@@ -245,7 +260,13 @@ fn inert(expression: glance.Expression) -> Bool {
     glance.Block(statements: [glance.Expression(inner)], ..) -> inert(inner)
     glance.BinaryOperator(name:, left:, right:, ..) ->
       case name {
-        glance.Pipe | glance.Concatenate -> False
+        // Arithmetic on floats ends the process when it overflows.
+        glance.Pipe
+        | glance.Concatenate
+        | glance.AddFloat
+        | glance.SubFloat
+        | glance.MultFloat
+        | glance.DivFloat -> False
         _ -> inert(left) && inert(right)
       }
     _ -> False

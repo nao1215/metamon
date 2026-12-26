@@ -10,6 +10,7 @@ gleam_stdlib = ">= 0.44.0 and < 2.0.0"
 gleam_json = ">= 3.0.0 and < 4.0.0"
 simplifile = ">= 2.0.0 and < 3.0.0"
 glance = ">= 7.0.0 and < 8.0.0"
+tom = ">= 2.0.0 and < 3.0.0"
 
 [dev-dependencies]
 gleeunit = ">= 1.0.0 and < 2.0.0"
@@ -96,9 +97,6 @@ unwrap_used = "error"
   "prefer_guard_clause",
   "redundant_case",
 ]
-# eunit gives a test more than its usual time only when a function whose
-# name ends in `_test_` returns it with a timeout.
-"test/mutation_e2e_test.gleam" = ["trailing_underscore"]
 # Runner is the panic delivery mechanism; generator panics on a
 # stuck `filter`.
 "src/metamon/internal/runner.gleam" = ["avoid_panic"]

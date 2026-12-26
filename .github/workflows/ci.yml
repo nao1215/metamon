@@ -93,6 +93,8 @@ jobs:
           gleam-version: ${{ matrix.gleam }}
       - run: gleam deps download
       - run: gleam test
+      - name: Run the mutation commands on a small project
+        run: gleam run -m mutation_e2e
 
   test-javascript:
     name: Test (JavaScript, Node ${{ matrix.node-version }})

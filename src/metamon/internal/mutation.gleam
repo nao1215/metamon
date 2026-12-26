@@ -15,6 +15,7 @@ import gleam/order
 import gleam/result
 import gleam/set.{type Set}
 import gleam/string
+import metamon/internal/local_paths
 import metamon/internal/mutant.{type Mutant}
 import metamon/internal/schema
 import metamon/internal/test_map.{type Deciding, type TestCase, type TestMap}
@@ -327,21 +328,22 @@ fn describe_merge_error(error: MergeError) -> String {
 
 // Choosing modules -----------------------------------------------------------
 
-/// The modules to mutate, sorted: `files` when any are given, otherwise
-/// every Gleam module in `all`, never one in `exclude`.
-/// `path` as `files_in` spells it: without `./` at its start and without a
-/// repeated `/`, so that one module given twice is one module.
+/// `path` as `files_in` spells it: without a `.` or an empty part between
+/// its `/`, so that one module given twice is one module. A path from the
+/// root of the file system keeps its first `/`.
 fn plain_path(path: String) -> String {
+  let parts =
+    string.split(path, "/")
+    |> list.filter(fn(part) { part != "." && part != "" })
+    |> string.join("/")
   case path {
-    "./" <> rest -> plain_path(rest)
-    _ ->
-      case string.contains(path, "//") {
-        True -> plain_path(string.replace(path, "//", "/"))
-        False -> path
-      }
+    "/" <> _ -> "/" <> parts
+    _ -> parts
   }
 }
 
+/// The modules to mutate, sorted: `files` when any are given, otherwise
+/// every Gleam module in `all`, never one in `exclude`.
 pub fn select_modules(
   all all: List(String),
   exclude exclude: List(String),
@@ -1204,31 +1206,9 @@ fn keep_path_dependencies(destination: String) -> Result(Nil, MutationError) {
     case simplifile.read(path) {
       // A project that was never built has no manifest.
       Error(_) -> Ok(Nil)
-      Ok(text) ->
-        case absolute_paths(text, root) {
-          rewritten if rewritten == text -> Ok(Nil)
-          rewritten -> write_file(path, rewritten)
-        }
+      Ok(text) -> write_file(path, local_paths.absolute(text, root))
     }
   })
-}
-
-/// The text of a `gleam.toml` or `manifest.toml` with every relative `path`
-/// of an inline table, which is how both files give a local dependency, made
-/// absolute from `root`.
-pub fn absolute_paths(text: String, root: String) -> String {
-  string.split(text, "\n")
-  |> list.map(fn(line) {
-    case string.split_once(line, "path = \"") {
-      Ok(#(before, after)) ->
-        case string.contains(before, "{"), after {
-          False, _ | True, "/" <> _ -> line
-          True, _ -> before <> "path = \"" <> root <> "/" <> after
-        }
-      Error(Nil) -> line
-    }
-  })
-  |> string.join("\n")
 }
 
 /// The top-level entries a copy of the project gets. The build directory is

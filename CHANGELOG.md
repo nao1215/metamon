@@ -9,11 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `gleam run -m metamon/mutation -- run` compiles the mutants together. Each copy of the project gets every mutated expression rewritten as a call that runs the mutant whose number is active, so one `gleam build` per copy replaces one per mutant, and a test run gets the number in `METAMON_SCHEMA_ACTIVE`. A mutant that cannot be compiled this way is compiled alone as before. The results files of multipartkit, sparklinekit and three modules of this repository were the same both ways. `run` prints how many mutants went each way. With 2 workers, the 209 mutants of multipartkit took 204 seconds instead of 383.
-- Finding the mutants of a module reads its lines once. It read them again for every mutant, which took 18 seconds for a module with 5000 mutants and takes well under a second now.
+- Finding the mutants of a module reads its lines once. It read them again for every mutant, which took 18 seconds for a module with 5000 mutants and takes 0.2 seconds now.
 
 ### Fixed
 
-- `gleam run -m metamon/mutation -- run` works in a project with a dependency given by a relative path, such as `core = { path = "../core" }`. The copies of the project looked for the dependency relative to themselves, so the run stopped with "the tests fail before any mutation" and a file error from `gleam`. Each copy now gets the absolute path in its `gleam.toml` and `manifest.toml`.
+- `gleam run -m metamon/mutation -- run` works in a project with a local dependency given by a relative path in an inline table, such as `core = { path = "../core" }`. The copies of the project looked for the dependency relative to themselves, so the run stopped with "the tests fail before any mutation" and a file error from `gleam`. Each copy now gets the absolute path in its `gleam.toml` and `manifest.toml`.
 - A score is 100.0% only when no mutant lives, and line coverage only when every line is reached. Rounding showed 1999 killed and 1 lived as 100.0%, which is 99.9% now. In the same way a score above zero is at least 0.1%.
 - The table that `baseline` writes into `doc/testing.md` names a module by its whole path under `src/`. A module in a directory named `src`, such as `src/app/src/util.gleam`, was shown as `app/util`.
 

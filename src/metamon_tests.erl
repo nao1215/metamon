@@ -330,7 +330,12 @@ trace_effects() ->
 %% count as an effect of the first test that reaches a mutant.
 read_active_mutant() ->
     case code:ensure_loaded(metamon_schema_ffi) of
-        {module, Module} -> Module:active();
+        {module, Module} ->
+            %% A project can have a module of this name of its own.
+            case erlang:function_exported(Module, added_by_metamon, 0) of
+                true -> Module:active();
+                false -> ok
+            end;
         _ -> ok
     end.
 

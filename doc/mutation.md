@@ -19,11 +19,11 @@ Pipes, string concatenation, patterns, strings and bit array options are left al
 Some mutants are still compiled one at a time, after the others, each with its own `gleam build`:
 
 - a mutant that changes the whole expression of an `assert`, or a `True` or `False` directly inside it, because a failed `assert` reports them
-- outside a guard, an `&&` that is the first operand of another `&&` and an `||` whose first operand is another `||`, because the mutant moves an operand: `a && b && c` with the first operator changed reads as `a || { b && c }`
+- outside a guard, an `&&` that is the first operand of another `&&` and an `||` whose first operand is another `||`, because the mutant moves an operand, so that `a && b && c` with the first operator changed reads as `a || { b && c }`
 - a mutant in a guard that holds a comment, a string and a line break, or more than 12 mutants
-- a division, a remainder or a multiplication whose first operand runs code, such as `f(a) / b`, because before Gleam 1.18 a division ran its second operand first
-- an operator without a space on each side
-- every mutant of a module that uses a name starting with `metamon_schema_`
+- a division, a remainder or a multiplication whose first operand runs code or does arithmetic on floats, such as `f(a) / b` or `{ a -. b } /. c`, because before Gleam 1.18 a division ran its second operand first
+- outside a guard, an operator without a space on each side
+- every mutant of a module that has `metamon_schema_` outside a comment
 - a mutant on a line that the compiler rejects when the mutants are compiled together
 - the mutants of a module after its first 5000, because the compiler needs about 50 MiB more for every 1000 mutants in one module
 

@@ -11,6 +11,7 @@ import gleam/option.{None, Some}
 import gleam/string
 import metamon
 import metamon/generator
+import metamon/internal/local_paths
 import metamon/internal/mutant
 import metamon/internal/mutation.{
   ByCovering, ByDeciding, ByEndless, BySuite, CompileError, Killed, Lived, Part,
@@ -966,23 +967,94 @@ pub fn the_evidence_line_counts_each_kind_test() {
 pub fn a_copy_gets_the_absolute_path_of_a_local_dependency_test() {
   let text =
     "name = \"app\"
-path = \"not/a/dependency\"
+path = \"../core\"
 
 [dependencies]
 gleam_stdlib = \">= 0.44.0 and < 2.0.0\"
 core = { path = \"../core\" }
+tight = {path=\"../shared core\"}
+single = { path = '../single' }
 shared = { path = \"/srv/shared\" }
-  { name = \"core\", version = \"1.0.0\", source = \"local\", path = \"../core\" },
+drive = { path = \"C:/libs/drive\" }
+remote = { git = \"https://example.org/repo\", ref = \"main\", path = \"../core\" }
+
+[dev-dependencies]
+tools = { path = \"tools\" }
 "
-  assert mutation.absolute_paths(text, "/home/me/app") == "name = \"app\"
-path = \"not/a/dependency\"
+  assert local_paths.absolute(text, "/home/me/app") == "name = \"app\"
+path = \"../core\"
 
 [dependencies]
 gleam_stdlib = \">= 0.44.0 and < 2.0.0\"
 core = { path = \"/home/me/app/../core\" }
+tight = {path=\"/home/me/app/../shared core\"}
+single = { path = \"/home/me/app/../single\" }
 shared = { path = \"/srv/shared\" }
-  { name = \"core\", version = \"1.0.0\", source = \"local\", path = \"/home/me/app/../core\" },
+drive = { path = \"C:/libs/drive\" }
+remote = { git = \"https://example.org/repo\", ref = \"main\", path = \"../core\" }
+
+[dev-dependencies]
+tools = { path = \"/home/me/app/tools\" }
 "
+}
+
+/// Only a dependency with a `path` and no `git` is a local one, and only a
+/// package of the manifest with the source `local`.
+pub fn a_copy_keeps_every_other_path_test() {
+  let text =
+    "dependencies = { filepath = \">= 1.0.0\" }
+
+[tools.other]
+core = { path = \"../core\" }
+"
+  assert local_paths.absolute(text, "/home/me/app") == text
+  let git =
+    "[dependencies]
+core = { git = \"https://example.org/repo\", ref = \"main\", path = \"packages/core\" }
+"
+  assert local_paths.absolute(git, "/home/me/app") == git
+  let manifest =
+    "packages = [
+  { name = \"core\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"local\", path = \"../core\" },
+  { name = \"far\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"git\", repo = \"https://example.org/repo\", commit = \"abc\", path = \"packages/far\" },
+]
+
+[requirements]
+core = { path = \"../core\" }
+"
+  assert local_paths.absolute(manifest, "/home/me/app") == "packages = [
+  { name = \"core\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"local\", path = \"/home/me/app/../core\" },
+  { name = \"far\", version = \"1.0.0\", build_tools = [\"gleam\"], requirements = [], source = \"git\", repo = \"https://example.org/repo\", commit = \"abc\", path = \"packages/far\" },
+]
+
+[requirements]
+core = { path = \"/home/me/app/../core\" }
+"
+  // A key that only ends in `path` or in `git` is another key.
+  let keys =
+    "[dependencies]
+core = { path = \"../core\" }
+other = { filepath = \"../core\", digit = \"1\", path = \"../core\" }
+"
+  assert local_paths.absolute(keys, "/r") == "[dependencies]
+core = { path = \"/r/../core\" }
+other = { filepath = \"../core\", digit = \"1\", path = \"/r/../core\" }
+"
+  let comment = "[dependencies]\ncore = { path = \"../core\" } # not from git\n"
+  assert local_paths.absolute(comment, "/r")
+    == "[dependencies]\ncore = { path = \"/r/../core\" } # not from git\n"
+  // A file that is not TOML stays as it is.
+  assert local_paths.absolute("core = { path = ", "/home/me/app")
+    == "core = { path = "
+}
+
+/// The root is written as a TOML string.
+pub fn a_copy_escapes_the_root_of_the_project_test() {
+  assert local_paths.absolute(
+      "[dependencies]\ncore = { path = \"../core\" }\n",
+      "/home/me/my \"app\"\\x",
+    )
+    == "[dependencies]\ncore = { path = \"/home/me/my \\\"app\\\"\\\\x/../core\" }\n"
 }
 
 pub fn an_error_says_what_went_wrong_test() {
@@ -1043,8 +1115,14 @@ pub fn a_merge_error_says_which_files_do_not_fit_test() {
 pub fn a_module_given_in_two_spellings_is_one_module_test() {
   assert mutation.select_modules(all: [], exclude: [], files: [
       "src/m.gleam", "./src/m.gleam", "src//m.gleam", "././src/n.gleam",
+      ".//src/m.gleam", "src/./m.gleam", "src/a/./b/.//c.gleam",
     ])
-    == ["src/m.gleam", "src/n.gleam"]
+    == ["src/a/b/c.gleam", "src/m.gleam", "src/n.gleam"]
+  // A path from the root of the file system stays one.
+  assert mutation.select_modules(all: [], exclude: [], files: [
+      "/src/m.gleam", "//src/./m.gleam",
+    ])
+    == ["/src/m.gleam"]
   assert mutation.select_modules(
       all: ["src/m.gleam", "src/n.gleam"],
       exclude: ["./src/m.gleam"],

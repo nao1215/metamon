@@ -32,6 +32,10 @@ build:
 test:
   gleam test
 
+# Run the mutation commands on a small project in build/mutation-e2e.
+e2e:
+  gleam run -m mutation_e2e
+
 docs:
   gleam docs build
 
