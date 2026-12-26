@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-27
+
 ### Changed
 
 - `gleam run -m metamon/mutation -- run` compiles the mutants together. Each copy of the project gets every mutated expression rewritten as a call that runs the mutant whose number is active, so one `gleam build` per copy replaces one per mutant, and a test run gets the number in `METAMON_SCHEMA_ACTIVE`. A mutant that cannot be compiled this way is compiled alone as before. The results files of multipartkit, sparklinekit and three modules of this repository were the same both ways. `run` prints how many mutants went each way. With 2 workers, the 209 mutants of multipartkit took 204 seconds instead of 383.
