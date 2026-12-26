@@ -771,6 +771,19 @@ fn describe_map(failure: MapFailure) -> String {
   }
 }
 
+/// The name the table gives the module in the file `path`: the path without
+/// the `src/` it starts with and the `.gleam` it ends with.
+fn shown_name(path: String) -> String {
+  let path = case path {
+    "src/" <> rest -> rest
+    _ -> path
+  }
+  case string.ends_with(path, ".gleam") {
+    True -> string.drop_end(path, 6)
+    False -> path
+  }
+}
+
 /// `path`, which is inside `directory`, relative to `directory`.
 pub fn relative_to(path: String, directory: String) -> String {
   string.drop_start(path, string.length(directory) + 1)
@@ -1104,6 +1117,47 @@ fn copy_project(destination: String) -> Result(Nil, MutationError) {
     #("build/dev", destination <> "/build/dev"),
   ])
   |> list.try_each(fn(pair) { copy_entry(pair.0, pair.1) })
+  |> result.try(fn(_) { keep_path_dependencies(destination) })
+}
+
+/// A dependency given by a path relative to the project is somewhere else
+/// seen from a copy, so the copy's `gleam.toml` and `manifest.toml` get the
+/// path from the root of the file system.
+fn keep_path_dependencies(destination: String) -> Result(Nil, MutationError) {
+  use root <- result.try(
+    simplifile.current_directory()
+    |> result.map_error(FailedToCopyProject(".", _)),
+  )
+  list.try_each(["gleam.toml", "manifest.toml"], fn(name) {
+    let path = destination <> "/" <> name
+    case simplifile.read(path) {
+      // A project that was never built has no manifest.
+      Error(_) -> Ok(Nil)
+      Ok(text) ->
+        case absolute_paths(text, root) {
+          rewritten if rewritten == text -> Ok(Nil)
+          rewritten -> write_file(path, rewritten)
+        }
+    }
+  })
+}
+
+/// The text of a `gleam.toml` or `manifest.toml` with every relative `path`
+/// of an inline table, which is how both files give a local dependency, made
+/// absolute from `root`.
+pub fn absolute_paths(text: String, root: String) -> String {
+  string.split(text, "\n")
+  |> list.map(fn(line) {
+    case string.split_once(line, "path = \"") {
+      Ok(#(before, after)) ->
+        case string.contains(before, "{"), after {
+          False, _ | True, "/" <> _ -> line
+          True, _ -> before <> "path = \"" <> root <> "/" <> after
+        }
+      Error(Nil) -> line
+    }
+  })
+  |> string.join("\n")
 }
 
 /// The top-level entries a copy of the project gets. The build directory is
@@ -1588,7 +1642,7 @@ fn run_limited(
     timeout_command,
     ["--kill-after=10", int.to_string(seconds), ..arguments],
     in: project,
-    with: environment,
+    with: schema.with_number(environment),
   )
 }
 
@@ -1991,10 +2045,7 @@ fn table(rows: List(Row)) -> String {
     "| Module | Killed | Lived | Timed out | Score |",
     "|---|---:|---:|---:|---:|",
     ..list.map(modules, fn(module) {
-      let name =
-        module
-        |> string.replace("src/", "")
-        |> string.replace(".gleam", "")
+      let name = shown_name(module)
       line(
         "`" <> name <> "`",
         list.filter(rows, fn(row) { row.file == module }),

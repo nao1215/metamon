@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `gleam run -m metamon/mutation -- run` compiles the mutants together. Each copy of the project gets every mutated expression rewritten as a call that runs the mutant whose number is active, so one `gleam build` per copy replaces one per mutant, and a test run gets the number in `METAMON_SCHEMA_ACTIVE`. A mutant that cannot be compiled this way is compiled alone as before, and the results are the same. `run` prints how many mutants went each way. With 2 workers, the 209 mutants of multipartkit took 204 seconds instead of 383.
 - Finding the mutants of a module reads its lines once. It read them again for every mutant, which took 18 seconds for a module with 5000 mutants and takes well under a second now.
 
+### Fixed
+
+- `gleam run -m metamon/mutation -- run` works in a project with a dependency given by a relative path, such as `core = { path = "../core" }`. The copies of the project looked for the dependency relative to themselves, so the run stopped with "the tests fail before any mutation" and a file error from `gleam`. Each copy now gets the absolute path in its `gleam.toml` and `manifest.toml`.
+- The table that `baseline` writes into `doc/testing.md` names a module by its whole path under `src/`. A module in a directory named `src`, such as `src/app/src/util.gleam`, was shown as `app/util`.
+
 ## [0.23.0] - 2026-12-23
 
 ### Changed
