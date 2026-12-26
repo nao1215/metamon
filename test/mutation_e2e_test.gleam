@@ -199,11 +199,15 @@ fn join_parts() -> Nil {
   Nil
 }
 
-/// `coverage` writes the lines that the tests of the project reach.
+/// `coverage` writes the lines that the tests of the project reach. A
+/// Gleam before 1.19 gives no lines to count, and the command says so.
 fn measure_lines() -> Nil {
-  assert mutation.execute(Coverage(e2e: [])) == Ok(0)
-  let assert Ok(text) = simplifile.read("build/coverage/lcov.info")
-  assert text == "SF:src/e2e_subject.gleam
+  case mutation.execute(Coverage(e2e: [])) {
+    Error(mutation.CoverageNeedsNewerGleam(version: _)) -> Nil
+    outcome -> {
+      assert outcome == Ok(0)
+      let assert Ok(text) = simplifile.read("build/coverage/lcov.info")
+      assert text == "SF:src/e2e_subject.gleam
 DA:2,2
 DA:6,1
 DA:11,4
@@ -212,6 +216,8 @@ LF:4
 LH:3
 end_of_record
 "
+    }
+  }
 }
 
 /// What eunit takes from a function whose name ends in `_test_`. On Erlang
