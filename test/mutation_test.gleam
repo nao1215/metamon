@@ -176,6 +176,55 @@ pub fn mutants_of_real_modules_apply_and_parse_test() {
   })
 }
 
+/// The line, text and column of a mutant, found the slow way: from the text
+/// before the mutant and the whole source, once per mutant.
+fn slow_place(source: String, offset: Int) -> #(Int, String, Int) {
+  let assert Ok(before) =
+    bit_array.slice(bit_array.from_string(source), 0, offset)
+    |> result_to_string
+  let lines = string.split(before, "\n")
+  let number = list.length(lines)
+  let assert Ok(start) = list.last(lines)
+  let assert Ok(text) =
+    string.split(source, "\n") |> list.drop(number - 1) |> list.first
+  #(number, string.trim(text), string.byte_size(string.trim_start(start)))
+}
+
+/// `find` reads the lines of a module once for all of its mutants. Each
+/// mutant still gets the line, text and column that the text before it
+/// gives, and each function the lines of its first and last byte.
+pub fn mutants_get_the_lines_the_slow_way_gives_test() {
+  use <- on_erlang
+  let assert Ok(files) = simplifile.get_files("src")
+  let sources =
+    list.filter(files, string.ends_with(_, ".gleam"))
+    |> list.map(fn(file) {
+      let assert Ok(source) = simplifile.read(file)
+      source
+    })
+  let odd =
+    "pub fn f(a, b) {\r\n  // é ü\n\tlet _ = \"ü\" a +\n\n b * 2 }\nfn g(a) { !a }"
+  list.each([odd, ..sources], fn(source) {
+    let assert Ok(found) = mutant.find(file: "src/m.gleam", source:)
+    let assert Ok(parsed) = glance.module(source)
+    list.each(found, fn(found) {
+      assert #(found.line, found.text, found.column)
+        == slow_place(source, found.offset)
+      let assert Ok(function) =
+        list.find(parsed.functions, fn(definition) {
+          definition.definition.location.start <= found.offset
+          && found.offset < definition.definition.location.end
+        })
+      let location = function.definition.location
+      assert found.function_lines
+        == #(
+          slow_place(source, location.start).0,
+          slow_place(source, location.end).0,
+        )
+    })
+  })
+}
+
 /// Lines added above a function move its mutants down but keep the text,
 /// column, mutator and function, which is what the gate matches on.
 pub fn moving_code_keeps_the_match_key_test() {
@@ -876,6 +925,18 @@ pub fn the_evidence_line_counts_each_kind_test() {
     == "decided 3 by the tests that reach the mutant, 1 by every test that could notice it, 0 by a test that never ends and 2 by the whole suite"
 }
 
+pub fn mutants_are_numbered_from_one_test() {
+  assert mutation.numbered(["a", "b", "c"]) == [#(1, "a"), #(2, "b"), #(3, "c")]
+  assert mutation.numbered([]) == []
+}
+
+pub fn the_built_line_counts_both_ways_test() {
+  assert mutation.built_line(195, 209)
+    == "compiled 195 of 209 mutants together and 14 one at a time"
+  assert mutation.built_line(0, 3)
+    == "compiled 0 of 3 mutants together and 3 one at a time"
+}
+
 pub fn the_map_line_gives_whole_seconds_test() {
   assert mutation.mapped_line(383, 1000, 3999)
     == "mapped 383 tests to the lines they reach in 2s"
@@ -964,7 +1025,7 @@ pub fn the_map_names_the_effect_of_each_test_test() {
   let open =
     list.map(test_map.open_tests(map), fn(test_case) { test_case.function })
   assert list.sort(open, string.compare)
-    == ["draws_a_seed_test", "reads_a_file_test"]
+    == ["draws_a_seed_test", "reads_a_file_test", "reads_another_term_test"]
 }
 
 // Deciding a mutant ----------------------------------------------------------

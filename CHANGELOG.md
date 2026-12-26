@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `gleam run -m metamon/mutation -- run` compiles the mutants together. Each copy of the project gets every mutated expression rewritten as a call that runs the mutant whose number is active, so one `gleam build` per copy replaces one per mutant, and a test run gets the number in `METAMON_SCHEMA_ACTIVE`. A mutant that cannot be compiled this way is compiled alone as before, and the results are the same. `run` prints how many mutants went each way. With 2 workers, the 209 mutants of multipartkit took 204 seconds instead of 383.
+- Finding the mutants of a module reads its lines once. It read them again for every mutant, which took 18 seconds for a module with 5000 mutants and takes well under a second now.
+
 ## [0.23.0] - 2026-12-23
 
 ### Changed

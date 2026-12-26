@@ -5,6 +5,7 @@
 
 import glance
 import gleam/bit_array
+import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -42,18 +43,76 @@ pub fn find(
 ) -> Result(List(Mutant), glance.Error) {
   use parsed <- result.map(glance.module(source))
   let bytes = bit_array.from_string(source)
-  parsed.functions
-  |> list.flat_map(fn(definition) {
-    let function = definition.definition
-    let lines = #(
-      line_number(bytes, function.location.start),
-      line_number(bytes, function.location.end),
+  let found =
+    list.map(parsed.functions, fn(definition) {
+      let function = definition.definition
+      #(function, list.flat_map(function.body, statement_edits(_, bytes)))
+    })
+  // The lines are read once for every offset, not once per mutant.
+  let lines =
+    list.flat_map(found, fn(pair) {
+      let #(function, edits) = pair
+      [
+        function.location.start,
+        function.location.end,
+        ..list.map(edits, fn(edit) { edit.offset })
+      ]
+    })
+    |> lines_at(source, _)
+  let number = fn(offset) {
+    dict.get(lines, offset)
+    |> result.map(fn(line) { line.number })
+    |> result.unwrap(0)
+  }
+  list.flat_map(found, fn(pair) {
+    let #(function, edits) = pair
+    let function_lines = #(
+      number(function.location.start),
+      number(function.location.end),
     )
-    function.body
-    |> list.flat_map(statement_edits(_, bytes))
-    |> list.filter_map(to_mutant(_, file, function.name, lines, bytes))
+    list.filter_map(edits, fn(edit) {
+      use line <- result.try(dict.get(lines, edit.offset))
+      to_mutant(edit, file, function.name, function_lines, line, bytes)
+    })
   })
   |> list.sort(fn(left, right) { int.compare(left.offset, right.offset) })
+}
+
+/// One line of a module: its 1-based number, the byte offset of its start
+/// and its text without the line break.
+type Line {
+  Line(number: Int, start: Int, text: String)
+}
+
+/// The line that holds the byte at each of `offsets`, by offset. The byte of
+/// a line break belongs to the line it ends.
+fn lines_at(source: String, offsets: List(Int)) -> Dict(Int, Line) {
+  let #(_, lines) =
+    string.split(source, "\n")
+    |> list.index_fold(#(0, []), fn(state, text, index) {
+      let #(start, lines) = state
+      #(start + string.byte_size(text) + 1, [
+        Line(number: index + 1, start:, text:),
+        ..lines
+      ])
+    })
+  sweep(list.reverse(lines), list.sort(offsets, int.compare), dict.new())
+}
+
+/// Walks the lines and the sorted offsets together.
+fn sweep(
+  lines: List(Line),
+  offsets: List(Int),
+  found: Dict(Int, Line),
+) -> Dict(Int, Line) {
+  case lines, offsets {
+    [line, ..later], [offset, ..rest] ->
+      case offset <= line.start + string.byte_size(line.text) {
+        True -> sweep(lines, rest, dict.insert(found, offset, line))
+        False -> sweep(later, offsets, found)
+      }
+    _, _ -> found
+  }
 }
 
 /// `source` with `mutant` applied. Fails only when the mutant was found in a
@@ -74,15 +133,22 @@ pub fn apply(
   |> bit_array.to_string
 }
 
+/// The mutant that `edit`, which is on `line`, makes. `text` is the trimmed
+/// line and `column` the bytes between its first character and the edit.
 fn to_mutant(
   edit: Edit,
   file: String,
   function: String,
   function_lines: #(Int, Int),
+  line: Line,
   source: BitArray,
 ) -> Result(Mutant, Nil) {
   use original <- result.try(slice_text(source, edit.offset, edit.length))
-  use #(line, text, column) <- result.map(line_at(source, edit.offset))
+  use before <- result.map(slice_text(
+    bit_array.from_string(line.text),
+    0,
+    edit.offset - line.start,
+  ))
   let mutator = case edit.replacement {
     "" -> "drop " <> original
     replacement -> original <> " -> " <> replacement
@@ -92,9 +158,9 @@ fn to_mutant(
     offset: edit.offset,
     length: edit.length,
     replacement: edit.replacement,
-    line:,
-    text:,
-    column:,
+    line: line.number,
+    text: string.trim(line.text),
+    column: string.byte_size(string.trim_start(before)),
     function:,
     function_lines:,
     mutator:,
@@ -110,38 +176,37 @@ fn slice_text(
   |> result.try(bit_array.to_string)
 }
 
-/// The 1-based line of the byte at `offset`.
-fn line_number(source: BitArray, offset: Int) -> Int {
-  slice_text(source, 0, offset)
-  |> result.map(fn(before) { list.length(string.split(before, "\n")) })
-  |> result.unwrap(0)
-}
-
-fn line_at(source: BitArray, offset: Int) -> Result(#(Int, String, Int), Nil) {
-  use before <- result.try(slice_text(source, 0, offset))
-  use whole <- result.try(bit_array.to_string(source))
-  let lines = string.split(before, "\n")
-  let number = list.length(lines)
-  use start <- result.try(list.last(lines))
-  use text <- result.map(
-    string.split(whole, "\n") |> list.drop(number - 1) |> list.first,
-  )
-  #(number, string.trim(text), string.byte_size(string.trim_start(start)))
-}
-
 fn statement_edits(
   statement: glance.Statement,
   source: BitArray,
 ) -> List(Edit) {
+  edits(statement_expression(statement), source)
+}
+
+/// The expression of `statement` that is searched for mutants.
+pub fn statement_expression(statement: glance.Statement) -> glance.Expression {
   case statement {
-    glance.Use(function:, ..) -> edits(function, source)
-    glance.Assignment(value:, ..) -> edits(value, source)
-    glance.Assert(expression:, ..) -> edits(expression, source)
-    glance.Expression(expression) -> edits(expression, source)
+    glance.Use(function:, ..) -> function
+    glance.Assignment(value:, ..) -> value
+    glance.Assert(expression:, ..) -> expression
+    glance.Expression(expression) -> expression
   }
 }
 
+/// The byte offsets of the mutants of `expression` and of those inside it.
+pub fn offsets(expression: glance.Expression, source: BitArray) -> List(Int) {
+  edits(expression, source) |> list.map(fn(edit) { edit.offset })
+}
+
 fn edits(expression: glance.Expression, source: BitArray) -> List(Edit) {
+  list.append(
+    own_edits(expression, source),
+    list.flat_map(parts(expression), fn(part) { edits(part.expression, source) }),
+  )
+}
+
+/// The mutant of `expression` itself, without those inside it.
+fn own_edits(expression: glance.Expression, source: BitArray) -> List(Edit) {
   case expression {
     glance.Variable(location:, name: "True") -> [
       Edit(offset: location.start, length: 4, replacement: "False"),
@@ -149,51 +214,76 @@ fn edits(expression: glance.Expression, source: BitArray) -> List(Edit) {
     glance.Variable(location:, name: "False") -> [
       Edit(offset: location.start, length: 5, replacement: "True"),
     ]
-    glance.NegateBool(location:, value:) -> [
+    glance.NegateBool(location:, ..) -> [
       Edit(offset: location.start, length: 1, replacement: ""),
-      ..edits(value, source)
     ]
     glance.BinaryOperator(name:, left:, right:, ..) ->
-      list.flatten([
-        operator_edit(name, left, right, source),
-        edits(left, source),
-        edits(right, source),
-      ])
-    glance.NegateInt(value:, ..) -> edits(value, source)
-    glance.Block(statements:, ..) ->
-      list.flat_map(statements, statement_edits(_, source))
-    glance.Fn(body:, ..) -> list.flat_map(body, statement_edits(_, source))
-    glance.Tuple(elements:, ..) -> each_edits(elements, source)
-    glance.List(elements:, rest:, ..) ->
-      list.append(each_edits(elements, source), optional_edits(rest, source))
-    glance.RecordUpdate(record:, fields:, ..) ->
-      list.append(
-        edits(record, source),
-        list.flat_map(fields, fn(field) { optional_edits(field.item, source) }),
-      )
-    glance.FieldAccess(container:, ..) -> edits(container, source)
-    glance.Call(function:, arguments:, ..) ->
-      list.append(edits(function, source), field_edits(arguments, source))
-    glance.TupleIndex(tuple:, ..) -> edits(tuple, source)
-    glance.FnCapture(function:, arguments_before:, arguments_after:, ..) ->
-      list.flatten([
-        edits(function, source),
-        field_edits(arguments_before, source),
-        field_edits(arguments_after, source),
-      ])
-    glance.BitString(segments:, ..) ->
-      list.flat_map(segments, fn(segment) { edits(segment.0, source) })
+      case operator_site(name, left, right, source) {
+        Ok(Site(offset:, text:, replacement:)) -> [
+          Edit(offset:, length: string.byte_size(text), replacement:),
+        ]
+        Error(Nil) -> []
+      }
+    _ -> []
+  }
+}
+
+/// An expression directly inside another one. `guard` marks the guard of a
+/// `case` clause, where a function cannot be called.
+pub type Part {
+  Part(expression: glance.Expression, guard: Bool)
+}
+
+/// The expressions directly inside `expression` that are searched for
+/// mutants, in source order within each kind.
+pub fn parts(expression: glance.Expression) -> List(Part) {
+  case expression {
     glance.Case(subjects:, clauses:, ..) ->
       list.append(
-        each_edits(subjects, source),
+        plain(subjects),
         list.flat_map(clauses, fn(clause) {
           list.append(
-            optional_edits(clause.guard, source),
-            edits(clause.body, source),
+            option.values([clause.guard])
+              |> list.map(Part(expression: _, guard: True)),
+            plain([clause.body]),
           )
         }),
       )
-    glance.Int(..)
+    _ -> plain(plain_parts(expression))
+  }
+}
+
+fn plain(expressions: List(glance.Expression)) -> List(Part) {
+  list.map(expressions, Part(expression: _, guard: False))
+}
+
+fn plain_parts(expression: glance.Expression) -> List(glance.Expression) {
+  case expression {
+    glance.NegateBool(value:, ..) | glance.NegateInt(value:, ..) -> [value]
+    glance.BinaryOperator(left:, right:, ..) -> [left, right]
+    glance.Block(statements:, ..) -> list.map(statements, statement_expression)
+    glance.Fn(body:, ..) -> list.map(body, statement_expression)
+    glance.Tuple(elements:, ..) -> elements
+    glance.List(elements:, rest:, ..) ->
+      list.append(elements, option.values([rest]))
+    glance.RecordUpdate(record:, fields:, ..) -> [
+      record,
+      ..option.values(list.map(fields, fn(field) { field.item }))
+    ]
+    glance.FieldAccess(container:, ..) -> [container]
+    glance.Call(function:, arguments:, ..) -> [
+      function,
+      ..field_items(arguments)
+    ]
+    glance.TupleIndex(tuple:, ..) -> [tuple]
+    glance.FnCapture(function:, arguments_before:, arguments_after:, ..) -> [
+      function,
+      ..list.append(field_items(arguments_before), field_items(arguments_after))
+    ]
+    glance.BitString(segments:, ..) ->
+      list.map(segments, fn(segment) { segment.0 })
+    glance.Case(..)
+    | glance.Int(..)
     | glance.Float(..)
     | glance.String(..)
     | glance.Variable(..)
@@ -203,32 +293,14 @@ fn edits(expression: glance.Expression, source: BitArray) -> List(Edit) {
   }
 }
 
-fn each_edits(
-  expressions: List(glance.Expression),
-  source: BitArray,
-) -> List(Edit) {
-  list.flat_map(expressions, edits(_, source))
-}
-
-fn optional_edits(
-  expression: Option(glance.Expression),
-  source: BitArray,
-) -> List(Edit) {
-  case expression {
-    Some(expression) -> edits(expression, source)
-    None -> []
-  }
-}
-
-fn field_edits(
+fn field_items(
   fields: List(glance.Field(glance.Expression)),
-  source: BitArray,
-) -> List(Edit) {
-  list.flat_map(fields, fn(field) {
+) -> List(glance.Expression) {
+  list.filter_map(fields, fn(field) {
     case field {
       glance.LabelledField(item:, ..) | glance.UnlabelledField(item:) ->
-        edits(item, source)
-      glance.ShorthandField(..) -> []
+        Ok(item)
+      glance.ShorthandField(..) -> Error(Nil)
     }
   })
 }
@@ -262,29 +334,26 @@ fn replacement(operator: glance.BinaryOperator) -> Option(#(String, String)) {
   }
 }
 
-/// glance records where the operands are, not the operator, so the operator
-/// is the first occurrence of its text between them outside a comment.
-fn operator_edit(
+/// Where the operator of a binary expression is, its text and what a mutant
+/// puts in its place.
+pub type Site {
+  Site(offset: Int, text: String, replacement: String)
+}
+
+/// The operator between `left` and `right`, when it has a mutant. glance
+/// records where the operands are, not the operator, so the operator is the
+/// first occurrence of its text between them outside a comment.
+pub fn operator_site(
   operator: glance.BinaryOperator,
   left: glance.Expression,
   right: glance.Expression,
   source: BitArray,
-) -> List(Edit) {
+) -> Result(Site, Nil) {
   let start = location(left).end
-  let found = {
-    use #(text, with) <- result.try(option.to_result(replacement(operator), Nil))
-    use gap <- result.try(slice_text(
-      source,
-      start,
-      location(right).start - start,
-    ))
-    use at <- result.map(find_operator(gap, text, 0))
-    Edit(offset: start + at, length: string.byte_size(text), replacement: with)
-  }
-  case found {
-    Ok(edit) -> [edit]
-    Error(Nil) -> []
-  }
+  use #(text, with) <- result.try(option.to_result(replacement(operator), Nil))
+  use gap <- result.try(slice_text(source, start, location(right).start - start))
+  use at <- result.map(find_operator(gap, text, 0))
+  Site(offset: start + at, text:, replacement: with)
 }
 
 fn find_operator(gap: String, text: String, at: Int) -> Result(Int, Nil) {
@@ -305,7 +374,8 @@ fn find_operator(gap: String, text: String, at: Int) -> Result(Int, Nil) {
   }
 }
 
-fn location(expression: glance.Expression) -> glance.Span {
+/// Where `expression` is in the source.
+pub fn location(expression: glance.Expression) -> glance.Span {
   case expression {
     glance.Int(location:, ..)
     | glance.Float(location:, ..)
