@@ -8,6 +8,7 @@ import gleeunit/should
 import metamon
 import metamon/generator
 import metamon/internal/seed
+import metamon/internal/tree
 import test_helpers
 
 pub fn return_is_constant_test() {
@@ -373,6 +374,53 @@ pub fn filter_drops_failing_edges_test() {
   should.be_false(list.contains(edges, 2))
 }
 
+pub fn filter_keeps_a_value_that_passes_test() {
+  let plain = generator.int(generator.range(0, 1_000_000))
+  let filtered = generator.filter(plain, fn(_) { True })
+  test_helpers.integers_from(0, 30)
+  |> list.each(fn(i) {
+    assert generator.generate(filtered, seed.seed(i), 50, 99).value
+      == generator.generate(plain, seed.seed(i), 50, 99).value
+  })
+}
+
+/// A rejected value is drawn again from the second half of the split seed.
+pub fn filter_draws_again_with_the_next_seed_test() {
+  let plain = generator.int(generator.range(0, 1_000_000))
+  test_helpers.integers_from(0, 30)
+  |> list.each(fn(i) {
+    let first = generator.generate(plain, seed.seed(i), 50, 99).value
+    let #(_, next) = seed.split(seed.seed(i))
+    let second = generator.generate(plain, next, 50, 99).value
+    let filtered = generator.filter(plain, fn(value) { value != first })
+    assert generator.generate(filtered, seed.seed(i), 50, 99).value == second
+  })
+}
+
+pub fn filter_drops_the_shrinks_that_fail_test() {
+  let even = fn(value) { value % 2 == 0 }
+  let filtered = generator.filter(generator.int(generator.range(0, 1000)), even)
+  test_helpers.integers_from(0, 30)
+  |> list.each(fn(i) {
+    let drawn = generator.generate(filtered, seed.seed(i), 99, 99)
+    assert even(drawn.value)
+    let assert Error(Nil) =
+      tree.shrinks_find(drawn.shrinks, fn(child) { !even(child.value) })
+  })
+}
+
+pub fn filter_panics_when_no_value_passes_test() {
+  let #(panicked, message) =
+    test_helpers.capture_panic(fn() {
+      let never =
+        generator.filter(generator.int(generator.range(0, 9)), fn(_) { False })
+      let _ = generator.generate(never, seed.seed(0), 10, 99)
+      Nil
+    })
+  assert panicked
+  assert string.contains(message, "metamon.filter")
+}
+
 pub fn sized_observes_size_test() {
   let g = generator.sized(fn(size) { generator.return(size) })
   let value_at_5 = generator.generate(g, seed.seed(0), 5, 99).value
@@ -559,4 +607,16 @@ pub fn sample_grows_the_size_like_a_run_test() {
   let assert [first, ..rest] = generator.sample(g, count: 100, seed: 3)
   should.equal(first, 0)
   should.be_true(list.any(rest, fn(n) { n > 500 }))
+}
+
+pub fn float_takes_its_bounds_in_either_order_test() {
+  let ordered = generator.float(from: 1.0, to: 5.0)
+  let reversed = generator.float(from: 5.0, to: 1.0)
+  test_helpers.integers_from(0, 30)
+  |> list.each(fn(i) {
+    let value = generator.generate(reversed, seed.seed(i), 50, 99).value
+    assert value >=. 1.0 && value <=. 5.0
+    assert value == generator.generate(ordered, seed.seed(i), 50, 99).value
+  })
+  assert generator.edges_of(reversed) == generator.edges_of(ordered)
 }

@@ -605,3 +605,10 @@ fn run_command(
   let _ = #(executable, arguments, directory, environment)
   Error(Nil)
 }
+
+pub fn a_run_gets_no_active_mutant_unless_it_names_one_test() {
+  assert schema.with_number([#("A", "1")])
+    == [#("METAMON_SCHEMA_ACTIVE", "0"), #("A", "1")]
+  assert schema.with_number([#("A", "1"), #("METAMON_SCHEMA_ACTIVE", "7")])
+    == [#("A", "1"), #("METAMON_SCHEMA_ACTIVE", "7")]
+}

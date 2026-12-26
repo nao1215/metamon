@@ -513,6 +513,19 @@ pub fn the_table_lists_each_module_and_the_total_test() {
 | all | 1 | 1 | 1 | 66.7% |"
 }
 
+/// Only the `src/` at the start of a path is not part of the name of a
+/// module.
+pub fn the_table_keeps_src_inside_the_name_of_a_module_test() {
+  let rows = [
+    Row(..row(1, 0, Killed), file: "src/app/src/util.gleam"),
+  ]
+  assert rendered_table(rows)
+    == "| Module | Killed | Lived | Timed out | Score |
+|---|---:|---:|---:|---:|
+| `app/src/util` | 1 | 0 | 0 | 100.0% |
+| all | 1 | 0 | 0 | 100.0% |"
+}
+
 /// The table `rows` give, between the markers of a document.
 fn rendered_table(rows: List(mutation.Row)) -> String {
   let assert Ok(rendered) =
@@ -923,6 +936,82 @@ pub fn the_evidence_line_counts_each_kind_test() {
       ByCovering, ByDeciding, ByCovering, BySuite, ByCovering, BySuite,
     ])
     == "decided 3 by the tests that reach the mutant, 1 by every test that could notice it, 0 by a test that never ends and 2 by the whole suite"
+}
+
+pub fn a_copy_gets_the_absolute_path_of_a_local_dependency_test() {
+  let text =
+    "name = \"app\"
+path = \"not/a/dependency\"
+
+[dependencies]
+gleam_stdlib = \">= 0.44.0 and < 2.0.0\"
+core = { path = \"../core\" }
+shared = { path = \"/srv/shared\" }
+  { name = \"core\", version = \"1.0.0\", source = \"local\", path = \"../core\" },
+"
+  assert mutation.absolute_paths(text, "/home/me/app") == "name = \"app\"
+path = \"not/a/dependency\"
+
+[dependencies]
+gleam_stdlib = \">= 0.44.0 and < 2.0.0\"
+core = { path = \"/home/me/app/../core\" }
+shared = { path = \"/srv/shared\" }
+  { name = \"core\", version = \"1.0.0\", source = \"local\", path = \"/home/me/app/../core\" },
+"
+}
+
+pub fn an_error_says_what_went_wrong_test() {
+  assert mutation.describe(mutation.FailedToReadFile(
+      "a.json",
+      simplifile.Enoent,
+    ))
+    == "cannot read a.json: No such file or directory"
+  assert mutation.describe(mutation.FailedToWriteFile(
+      "a.json",
+      simplifile.Eacces,
+    ))
+    == "cannot write a.json: Permission denied"
+  assert mutation.describe(mutation.FailedToCopyProject(
+      "src",
+      simplifile.Enospc,
+    ))
+    == "cannot copy src: No space left on device"
+  assert mutation.describe(mutation.FailedToParseModule("src/a.gleam"))
+    == "src/a.gleam: glance cannot parse this module"
+  assert mutation.describe(mutation.NotAResultsFile("a.json"))
+    == "a.json: not a mutation results file"
+  assert mutation.describe(mutation.TimeoutCommandMissing)
+    == "neither timeout nor gtimeout is on PATH (install GNU coreutils)"
+  assert mutation.describe(mutation.ErlMissing)
+    == "erl is not on PATH: coverage runs on the Erlang target"
+  assert mutation.describe(mutation.NoPackageName)
+    == "gleam.toml has no name line"
+  assert mutation.describe(mutation.CoverageFailed(status: 3))
+    == "measuring the coverage failed (erl exited with 3); build/coverage/lcov.info was left as it was"
+  assert mutation.describe(mutation.E2ePrepareFailed(status: 2))
+    == "compiling the modules for --e2e failed (erl exited with 2); build/coverage/lcov.info was left as it was"
+  assert mutation.describe(mutation.UnmutatedTestsFailed(output: "1 failures"))
+    == "the tests fail before any mutation:\n1 failures"
+  assert string.starts_with(
+    mutation.describe(mutation.CoverageNeedsNewerGleam(version: "gleam 1.18.0")),
+    "coverage needs Gleam 1.19 or later",
+  )
+  assert string.ends_with(
+    mutation.describe(mutation.CoverageNeedsNewerGleam(version: "gleam 1.18.0")),
+    "gleam --version printed: gleam 1.18.0",
+  )
+}
+
+pub fn a_merge_error_says_which_files_do_not_fit_test() {
+  let describe = fn(reason) { mutation.describe(mutation.CannotMerge(reason)) }
+  assert describe(mutation.NoResults)
+    == "cannot merge the results: no results files"
+  assert describe(mutation.DifferentRuns)
+    == "cannot merge the results: the files were made from different modules or exclusions"
+  assert describe(mutation.NotSharded)
+    == "cannot merge the results: a results file is not from a sharded run"
+  assert describe(mutation.PartsMissingOrRepeated(count: 3))
+    == "cannot merge the results: every part from 1 to 3 must appear once"
 }
 
 pub fn mutants_are_numbered_from_one_test() {
