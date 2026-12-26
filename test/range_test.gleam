@@ -92,3 +92,12 @@ pub fn int_values_shrink_toward_the_origin_test() {
     }
   })
 }
+
+/// A largest size of zero or less counts as one, so no size divides by zero.
+pub fn linear_bounds_with_no_largest_size_test() {
+  should.equal(interval.bounds(linear(0, 100), 0, 0), #(0, 0))
+  should.equal(interval.bounds(linear(0, 100), 1, 0), #(0, 100))
+  should.equal(interval.bounds(linear(0, 100), 50, 0), #(0, 100))
+  should.equal(interval.bounds(linear(0, 100), 50, -5), #(0, 100))
+  should.equal(interval.bounds(linear(10, 20), 0, 0), #(10, 10))
+}

@@ -194,3 +194,22 @@ fn is_in_order_subsequence(sub: List(Int), full: List(Int)) -> Bool {
       }
   }
 }
+
+/// Past 2^53 every float is a whole number already, so the candidates are
+/// the origin and the halves only.
+pub fn float_toward_skips_the_whole_number_of_a_huge_value_test() {
+  should.equal(list.take(shrink.float_toward(0.0, 1.0e16, -1.0e17, 1.0e17), 3), [
+    0.0,
+    5.0e15,
+    7.5e15,
+  ])
+  should.equal(list.take(shrink.float_toward(0.0, 1000.5, -1.0e17, 1.0e17), 3), [
+    0.0,
+    1000.0,
+    500.25,
+  ])
+  should.equal(
+    list.take(shrink.float_toward(0.0, -1000.5, -1.0e17, 1.0e17), 3),
+    [0.0, -1000.0, -500.25],
+  )
+}

@@ -96,6 +96,9 @@ unwrap_used = "error"
   "prefer_guard_clause",
   "redundant_case",
 ]
+# eunit gives a test more than its usual time only when a function whose
+# name ends in `_test_` returns it with a timeout.
+"test/mutation_e2e_test.gleam" = ["trailing_underscore"]
 # Runner is the panic delivery mechanism; generator panics on a
 # stuck `filter`.
 "src/metamon/internal/runner.gleam" = ["avoid_panic"]
