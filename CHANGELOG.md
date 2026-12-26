@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `gleam run -m metamon/mutation -- run` works in a project with a dependency given by a relative path, such as `core = { path = "../core" }`. The copies of the project looked for the dependency relative to themselves, so the run stopped with "the tests fail before any mutation" and a file error from `gleam`. Each copy now gets the absolute path in its `gleam.toml` and `manifest.toml`.
+- A score is 100.0% only when no mutant lives, and line coverage only when every line is reached. Rounding showed 1999 killed and 1 lived as 100.0%, which is 99.9% now. In the same way a score above zero is at least 0.1%.
 - The table that `baseline` writes into `doc/testing.md` names a module by its whole path under `src/`. A module in a directory named `src`, such as `src/app/src/util.gleam`, was shown as `app/util`.
 
 ## [0.23.0] - 2026-12-23

@@ -81,7 +81,7 @@ gleam run -m metamon/mutation -- coverage [--e2e COMMAND]...
 - `doc-check` exits with 1 when the table in `doc/testing.md` does not match the baseline.
 - `coverage` runs the tests with every module under `src/` measured and writes the lines they reach to `build/coverage/lcov.info`. `--e2e` adds the lines that an end-to-end suite reaches. See [Line coverage](#line-coverage).
 
-The score is (killed + timed out) / (killed + timed out + lived); a mutant that does not compile is not counted.
+The score is (killed + timed out) / (killed + timed out + lived); a mutant that does not compile is not counted. It is shown to a tenth of a percent and is 100.0% only when no mutant lives, so 1999 killed and 1 lived is 99.9%.
 
 ## Survivors and the gate
 

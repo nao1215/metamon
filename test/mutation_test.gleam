@@ -404,6 +404,31 @@ fn total_line(
   line
 }
 
+/// A score that rounds up to 100.0% would hide the mutants that live, and
+/// one that rounds down to 0.0% the ones that were killed.
+pub fn the_score_is_whole_only_when_nothing_is_left_test() {
+  assert total_line(killed: 1999, lived: 1, timed_out: 0, compile_error: 0)
+    == "| all | 1999 | 1 | 0 | 99.9% |"
+  assert total_line(killed: 1, lived: 1999, timed_out: 0, compile_error: 0)
+    == "| all | 1 | 1999 | 0 | 0.1% |"
+  assert total_line(killed: 2000, lived: 0, timed_out: 0, compile_error: 0)
+    == "| all | 2000 | 0 | 0 | 100.0% |"
+  assert total_line(killed: 0, lived: 2000, timed_out: 0, compile_error: 0)
+    == "| all | 0 | 2000 | 0 | 0.0% |"
+}
+
+pub fn line_coverage_is_whole_only_when_every_line_is_reached_test() {
+  let reached =
+    list.repeat("", 1999)
+    |> list.index_map(fn(_, index) {
+      "a\t" <> int.to_string(index + 1) <> "\t1\n"
+    })
+    |> string.concat
+  let #(_, line) =
+    mutation.coverage_report(reached <> "a\t2000\t0\n", dict.new())
+  assert line == "line coverage 99.9%: 1999 of 2000 lines reached"
+}
+
 pub fn the_score_counts_timeouts_as_killed_test() {
   assert total_line(killed: 0, lived: 0, timed_out: 0, compile_error: 3)
     == "| all | 0 | 0 | 0 | 100.0% |"
