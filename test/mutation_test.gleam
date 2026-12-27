@@ -1722,6 +1722,15 @@ pub fn an_open_test_that_works_without_end_runs_again_test() {
     }
   }
   assert decided(unnamed, never, 0) == #(TimedOut, BySuite)
+  // A run alone that gives no answer confirms nothing.
+  let unanswered = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(12, "opened")
+      ["opened"] -> Error(Nil)
+      _ -> passes(names)
+    }
+  }
+  assert decided(unanswered, never, 0) == #(TimedOut, BySuite)
   let once = fn(names) {
     case names {
       ["closed", "opened"] -> stopped(12, "opened")
