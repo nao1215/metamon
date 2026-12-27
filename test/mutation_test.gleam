@@ -1442,18 +1442,29 @@ pub fn the_map_status_says_whether_a_test_failed_alone_test() {
 
 pub fn the_failed_test_is_read_from_the_last_line_test() {
   let fast =
-    test_map.TestCase(module: "m_test", function: "fast_test", microseconds: 1)
+    test_map.TestCase(
+      module: "m_test",
+      function: "fast_test",
+      microseconds: 1,
+      reductions: 30,
+    )
   let slow =
     test_map.TestCase(
       module: "m_test",
       function: "slow_test",
       microseconds: 1_000_000,
+      reductions: 900,
     )
   let tests = [fast, slow]
-  assert mutation.failed_test("m_test:slow_test:4000\n\n", tests) == Some(slow)
-  assert mutation.failed_test("noise\nm_test:fast_test:2000\n", tests)
+  assert mutation.failed_test("m_test:slow_test:4000:50000:900\n\n", tests)
+    == Some(slow)
+  assert mutation.failed_test("noise\nm_test:fast_test:2000:10000:30\n", tests)
     == Some(fast)
-  assert mutation.failed_test("m_test:fast_test:2000\nnoise\n", tests) == None
+  assert mutation.failed_test("m_test:fast_test:2000:10000:30\nnoise\n", tests)
+    == None
+  // The line of a run that only tells whether the test ever ends.
+  assert mutation.failed_test("m_test:fast_test:10000:10000:30\n", tests)
+    == None
   assert mutation.failed_test("", tests) == None
 }
 
@@ -1472,12 +1483,6 @@ pub fn only_a_plain_main_leaves_nothing_but_the_tests_test() {
 pub fn tests_that_take_half_the_timeout_need_the_whole_suite_test() {
   assert mutation.fits_the_suite(30_000, 60)
   assert !mutation.fits_the_suite(30_001, 60)
-}
-
-pub fn an_endless_test_fails_a_suite_that_has_53_seconds_left_test() {
-  assert mutation.waits_for_a_test(7000, 60)
-  assert !mutation.waits_for_a_test(7001, 60)
-  assert mutation.waits_for_a_test(84_000, 336)
 }
 
 pub fn the_map_names_the_effect_of_each_test_test() {
@@ -1510,16 +1515,24 @@ pub fn the_map_names_the_effect_of_each_test_test() {
 // Deciding a mutant ----------------------------------------------------------
 
 fn test_case(name: String) {
-  test_map.TestCase(module: "m", function: name, microseconds: 1)
+  test_map.TestCase(module: "m", function: name, microseconds: 1, reductions: 1)
 }
 
+/// The answer of a run that stopped at the test `name`.
 fn stopped(status: Int, name: String) {
-  Ok(#(status, "noise\nm:" <> name <> ":2000\n"))
+  let assert [argument] = test_map.run_arguments([test_case(name)])
+  Ok(#(status, "noise\n" <> argument <> "\n"))
+}
+
+/// The answer of the run that only tells whether the test `name` ever ends.
+fn stopped_long(status: Int, name: String) {
+  let #(argument, _) = test_map.endless_run(test_case(name))
+  Ok(#(status, "noise\n" <> argument <> "\n"))
 }
 
 /// Decides a mutant that `closed` and `opened` reach, with `other` entering
 /// its function too. `run` and `run_long` answer for the names of the tests
-/// they get, the suite takes a second and may take a minute, and a mutant the
+/// they get, the suite may take a minute, and a mutant the
 /// whole suite decides has timed out, which no other answer here gives.
 fn decided(run, run_long, elapsed: Int) {
   let names = fn(tests: List(test_map.TestCase)) {
@@ -1531,7 +1544,6 @@ fn decided(run, run_long, elapsed: Int) {
     Some(
       test_map.Deciding(first: [test_case("other"), opened], again: [opened]),
     ),
-    clean: 1000,
     timeout: 60,
     started: 5000,
     actions: actions(
@@ -1611,6 +1623,8 @@ pub fn a_slow_test_after_the_covering_ones_needs_the_suite_test() {
     }
   }
   assert decided(run, passes, 0) == #(TimedOut, BySuite)
+  // It runs once more alone, as one of the covering tests does.
+  assert decided(run, stopped_long(11, _), 0) == #(TimedOut, ByEndless)
 }
 
 pub fn a_retry_of_the_open_tests_can_kill_test() {
@@ -1629,30 +1643,92 @@ pub fn tests_that_leave_the_suite_too_little_time_do_not_decide_test() {
   assert decided(passes, passes, 30_001) == #(TimedOut, BySuite)
 }
 
-pub fn an_endless_test_kills_test() {
+/// A test that waits past its time runs once more alone, for a hundred
+/// times as long as it took, before the mutant counts as timed out.
+pub fn a_test_that_never_ends_times_out_test() {
   let run = fn(names) {
     case names {
       ["closed", "opened"] -> stopped(11, "closed")
       _ -> passes(names)
     }
   }
-  let endless = fn(name) { stopped(11, name) }
-  assert decided(run, endless, 0) == #(Killed, ByEndless)
+  assert decided(run, stopped_long(11, _), 0) == #(TimedOut, ByEndless)
+  assert decided(run, stopped_long(12, _), 0) == #(TimedOut, ByEndless)
+  assert decided(run, stopped_long(13, _), 0) == #(TimedOut, ByEndless)
   assert decided(run, passes, 0) == #(TimedOut, BySuite)
-  // A suite of ten seconds has no time left for a test stopped after 50.
-  assert mutation.decide(
-      [test_case("closed")],
-      Some(test_map.Deciding(first: [], again: [])),
-      clean: 10_000,
-      timeout: 60,
-      started: 5000,
-      actions: actions(
-        fn(_) { stopped(11, "closed") },
-        fn(_) { endless("closed") },
-        0,
-      ),
-    )
-    == #(TimedOut, BySuite)
+  // An answer that does not name the run says nothing.
+  assert decided(run, stopped(11, _), 0) == #(TimedOut, BySuite)
+  assert decided(run, fn(_) { Ok(#(11, "")) }, 0) == #(TimedOut, BySuite)
+}
+
+/// A test that did a hundred times its work without ending does the same
+/// work in every run, so no other run has to confirm it.
+pub fn a_test_that_works_without_end_times_out_test() {
+  // A run alone for longer would say that the test ends.
+  let never = passes
+  let run = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(12, "closed")
+      _ -> passes(names)
+    }
+  }
+  assert decided(run, never, 0) == #(TimedOut, ByEndless)
+  // So it is for a test that still computed when its time for that was over.
+  let overtime = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(13, "closed")
+      _ -> passes(names)
+    }
+  }
+  assert decided(overtime, never, 0) == #(TimedOut, ByEndless)
+  // One of the tests that stand in for the suite.
+  let other = fn(names) {
+    case names {
+      ["other", "opened"] -> stopped(12, "other")
+      _ -> passes(names)
+    }
+  }
+  assert decided(other, never, 0) == #(TimedOut, ByEndless)
+  // The whole suite would not end either, however long the tests took.
+  assert decided(other, never, 30_001) == #(TimedOut, ByEndless)
+}
+
+/// An open test can do other work in another run, so it runs again alone.
+pub fn an_open_test_that_works_without_end_runs_again_test() {
+  // A run alone for longer would say that the test ends.
+  let never = passes
+  let twice = fn(names) {
+    case names {
+      ["closed", "opened"] | ["opened"] -> stopped(12, "opened")
+      _ -> passes(names)
+    }
+  }
+  assert decided(twice, never, 0) == #(TimedOut, ByEndless)
+  // It can reach its reductions in one run and its time in the other.
+  let either = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(12, "opened")
+      ["opened"] -> stopped(13, "opened")
+      _ -> passes(names)
+    }
+  }
+  assert decided(either, never, 0) == #(TimedOut, ByEndless)
+  // The run alone has to name the test.
+  let unnamed = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(12, "opened")
+      ["opened"] -> Ok(#(12, ""))
+      _ -> passes(names)
+    }
+  }
+  assert decided(unnamed, never, 0) == #(TimedOut, BySuite)
+  let once = fn(names) {
+    case names {
+      ["closed", "opened"] -> stopped(12, "opened")
+      _ -> passes(names)
+    }
+  }
+  assert decided(once, never, 0) == #(TimedOut, BySuite)
 }
 
 pub fn without_a_narrow_choice_only_a_repeated_failure_kills_test() {
@@ -1660,7 +1736,6 @@ pub fn without_a_narrow_choice_only_a_repeated_failure_kills_test() {
     mutation.decide(
       covering,
       None,
-      clean: 1000,
       timeout: 60,
       started: 5000,
       actions: actions(run, fn(_) { stopped(11, "closed") }, 0),
@@ -1680,6 +1755,15 @@ pub fn without_a_narrow_choice_only_a_repeated_failure_kills_test() {
   assert decide(closed, fn(_) { stopped(10, "closed") })
     == #(Killed, ByCovering)
   assert decide(closed, fn(_) { stopped(11, "closed") }) == #(TimedOut, BySuite)
+  assert decide(closed, fn(_) { stopped(12, "closed") })
+    == #(TimedOut, ByEndless)
+  let works_once = fn(tests) {
+    case tests {
+      [_] -> passes(tests)
+      _ -> stopped(12, "closed")
+    }
+  }
+  assert decide(closed, works_once) == #(TimedOut, BySuite)
 }
 
 pub fn a_mutant_that_does_not_build_runs_no_test_test() {
@@ -1690,7 +1774,6 @@ pub fn a_mutant_that_does_not_build_runs_no_test_test() {
   assert mutation.decide(
       [],
       Some(test_map.Deciding(first: [], again: [])),
-      clean: 1000,
       timeout: 60,
       started: 5000,
       actions:,

@@ -9,9 +9,12 @@ import gleam/result
 import gleam/set.{type Set}
 import gleam/string
 
-/// One test function and how long it took alone, under `cover`.
+/// One test function, how long it took alone, under `cover`, and how many
+/// reductions its process took for that. The runtime counts the work of a
+/// process in reductions, about one for each call of a function, so a test
+/// takes as many on a slow or busy machine as on a fast one.
 pub type TestCase {
-  TestCase(module: String, function: String, microseconds: Int)
+  TestCase(module: String, function: String, microseconds: Int, reductions: Int)
 }
 
 /// The tests by index, in the order of the whole suite, and for each measured
@@ -77,10 +80,11 @@ pub fn parse(text: String) -> TestMap {
 /// not in the map: one that failed alone, a generator or a malformed line.
 fn parse_line(parsed: Parsed, fields: List(String)) -> Result(Parsed, Nil) {
   case fields {
-    ["test", index, module, function, microseconds, "pass", effect] -> {
+    ["test", index, module, function, microseconds, "pass", effect, work] -> {
       use index <- result.try(int.parse(index))
-      use microseconds <- result.map(int.parse(microseconds))
-      let test_case = TestCase(module:, function:, microseconds:)
+      use microseconds <- result.try(int.parse(microseconds))
+      use reductions <- result.map(int.parse(work))
+      let test_case = TestCase(module:, function:, microseconds:, reductions:)
       Parsed(
         ..parsed,
         tests: dict.insert(parsed.tests, index, test_case),
@@ -209,31 +213,43 @@ fn test_limit(test_case: TestCase) -> Int {
   int.clamp(test_case.microseconds * 4 / 1000, min: 2000, max: 50_000)
 }
 
-/// The arguments `metamon_tests:run/0` takes for `tests`.
+/// Milliseconds after which a test counts as one that never ends with a
+/// mutant: a hundred times as long as it took alone, at least ten seconds
+/// and at most the 50 seconds that `gleam test` gives it.
+fn endless_limit(test_case: TestCase) -> Int {
+  int.clamp(test_case.microseconds * 100 / 1000, min: 10_000, max: 50_000)
+}
+
+/// The arguments `metamon_tests:run/0` takes for `tests`. A test that is
+/// past `test_limit` and has done more work than it did alone is still
+/// computing, so it may go on until `endless_limit`.
 pub fn run_arguments(tests: List(TestCase)) -> List(String) {
   list.map(tests, fn(test_case) { argument(test_case, test_limit(test_case)) })
 }
 
 /// The argument of `metamon_tests:run/0` that tells whether a test never ends
-/// with a mutant, and the seconds that run may take: the test counts as
-/// endless after a hundred times as long as it took alone, at least ten
-/// seconds and at most the 50 seconds that `gleam test` gives it.
+/// with a mutant, and the seconds that run may take. The test may wait until
+/// `endless_limit` whatever work it has done.
 pub fn endless_run(test_case: TestCase) -> #(String, Int) {
-  let limit =
-    int.clamp(test_case.microseconds * 100 / 1000, min: 10_000, max: 50_000)
+  let limit = endless_limit(test_case)
   #(argument(test_case, limit), 30 + limit / 1000)
 }
 
+/// A test for `metamon_tests:run/0`: its name, the milliseconds it may wait,
+/// those it may compute and the reductions it took alone.
 fn argument(test_case: TestCase, milliseconds: Int) -> String {
-  test_case.module
-  <> ":"
-  <> test_case.function
-  <> ":"
-  <> int.to_string(milliseconds)
+  [
+    test_case.module,
+    test_case.function,
+    int.to_string(milliseconds),
+    int.to_string(endless_limit(test_case)),
+    int.to_string(test_case.reductions),
+  ]
+  |> string.join(":")
 }
 
-/// Seconds the run of `tests` may take as a whole: the sum of their limits
-/// and half a minute to start the runtime.
+/// Seconds the run of `tests` may take as a whole: as long as each of them
+/// may compute, and half a minute to start the runtime.
 pub fn run_timeout(tests: List(TestCase)) -> Int {
-  30 + int.sum(list.map(tests, test_limit)) / 1000
+  30 + int.sum(list.map(tests, endless_limit)) / 1000
 }
