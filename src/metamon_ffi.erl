@@ -247,17 +247,18 @@ keep_tail(Port, Head, Tail, Data, Dropped) ->
             collect_output(Port, Head, Joined, Dropped)
     end.
 
-%% Run Tests, each "module:function:milliseconds", with mutant Number active
-%% in the resident runtime of Directory and return {ok, {Status, Output}} as
-%% `metamon_tests:run/0` would give them in a fresh runtime: 0, or 10 with
-%% the test that failed on a line. `metamon_tests:serve/0`
+%% Run Tests, each "module:function:wait:compute:reductions", with mutant
+%% Number active in the resident runtime of Directory and return
+%% {ok, {Status, Output}} as `metamon_tests:run/0` would give them in a fresh
+%% runtime: 0, or 10 with the test that failed on a line, or 12 with the test
+%% that took a hundred times its reductions. `metamon_tests:serve/0`
 %% describes the runtime. The calling process starts it with Executable,
 %% Arguments and Environment on the first call and keeps it, by Directory,
 %% until the process ends.
 %%
 %% {error, nil} says that a fresh runtime could answer differently, so the
 %% caller has to start one: the resident runtime did not start, it ended, a
-%% test did more in it than compute or ran past its milliseconds, or the run
+%% test did more in it than compute or ran past its time, or the run
 %% took more than Seconds. The runtime ends then and the next call starts
 %% another. It also ends, after its answer, when a test took much memory or
 %% made an atom.

@@ -22,8 +22,9 @@
 %% share K of N runs every N-th test, starting at the K-th counted from 0,
 %% so that copies of the project can map the tests in parallel; the indices
 %% are those of the whole list. Writes one line per test,
-%% "test<TAB>index<TAB>module<TAB>function<TAB>microseconds<TAB>status<TAB>effect",
-%% where the effect is what `watch/1` saw the test do, then one line per line
+%% "test<TAB>index<TAB>module<TAB>function<TAB>microseconds<TAB>status<TAB>effect<TAB>reductions",
+%% where the effect is what `watch/1` saw the test do and the reductions are
+%% those its process took, 0 for a test that did not pass, then one line per line
 %% of a measured module, "line<TAB>module<TAB>line<TAB>index,index,...",
 %% listing the tests that reach it; a line no test reaches has an empty list.
 %% "start<TAB>module<TAB>line" is a line that ran before the first test, and
@@ -51,24 +52,24 @@ map() ->
             fun({Index, {M, F}}) ->
                 reset(Counter),
                 Started = erlang:monotonic_time(microsecond),
-                {Status, Effect} = watch_one(M, F, 500000, Sink),
+                {Status, Effect, Work} = watch_work(M, F, {500000, 500000, 0}, Sink),
                 Elapsed = erlang:monotonic_time(microsecond) - Started,
                 Reached = [Key || {Key, Calls} <- counts(Counter), Calls > 0],
-                {Index, M, F, Elapsed, Status, Effect, Reached}
+                {Index, M, F, Elapsed, Status, Effect, Work, Reached}
             end,
             [{I, T} || {I, T} <- lists:zip(lists:seq(0, length(Tests) - 1), Tests),
                        I rem list_to_integer(Shares) =:= list_to_integer(Share)]),
         ByLine = lists:foldl(
-            fun({Index, _, _, _, _, _, Reached}, Acc) ->
+            fun({Index, _, _, _, _, _, _, Reached}, Acc) ->
                 lists:foldl(fun(Key, A) ->
                                 maps:update_with(Key, fun(L) -> [Index | L] end,
                                                  [Index], A)
                             end, Acc, Reached)
             end, #{}, Runs),
         Executable = lists:usort([Key || {Key, _} <- counts(Counter)]),
-        TestLines = [io_lib:format("test\t~B\t~s\t~s\t~B\t~s\t~s~n",
-                                   [Index, M, F, Elapsed, Status, Effect])
-                     || {Index, M, F, Elapsed, Status, Effect, _} <- Runs],
+        TestLines = [io_lib:format("test\t~B\t~s\t~s\t~B\t~s\t~s\t~B~n",
+                                   [Index, M, F, Elapsed, Status, Effect, Work])
+                     || {Index, M, F, Elapsed, Status, Effect, Work, _} <- Runs],
         StartLines = [io_lib:format("start\t~s\t~B~n", [Module, Line])
                       || {Module, Line} <- AtStart],
         Generators = [io_lib:format("generator\t~s~n", [M])
@@ -80,7 +81,7 @@ map() ->
                                                                maps:get({Module, Line}, ByLine, []))])])
                      || {Module, Line} <- Executable],
         ok = file:write_file(Output, [TestLines, LineLines, StartLines, Generators]),
-        Failed = [{M, F, Status} || {_, M, F, _, Status, _, _} <- Runs, Status =/= pass],
+        Failed = [{M, F, Status} || {_, M, F, _, Status, _, _, _} <- Runs, Status =/= pass],
         [io:format(standard_error, "~s:~s ~s when run alone~n", [M, F, Status])
          || {M, F, Status} <- Failed],
         erlang:halt(case Failed of [] -> 0; _ -> 10 end)
@@ -144,12 +145,29 @@ counts({cover, Modules}) ->
                           {{_, Line}, Calls} <- Counts,
                           Line > 0].
 
-%% Plain arguments: the package, then one "module:function:milliseconds" per
-%% test, in the order to run them. Halts with 0 when every test passes, 10 at
-%% the first that fails and 11 at the first that runs past its milliseconds,
-%% after printing that test's argument on a line of its own, and with 2 when
-%% the tests could not be started. Any other status, such as 1 when `erl`
-%% cannot evaluate `run/0`, means the tests did not run.
+%% Plain arguments: the package, then one test per argument, in the order to
+%% run them. Halts with 0 when every test passes, 10 at the first that fails,
+%% 11 at the first that waits past its milliseconds, 12 at the first that
+%% works without end and 13 at the first that still computes after the
+%% milliseconds it has for that, after printing that test's argument on a
+%% line of its own, and with 2 when the tests could not be started. Any other status,
+%% such as 1 when `erl` cannot evaluate `run/0`, means the tests did not run.
+%%
+%% A test is "module:function:wait:compute:reductions". The reductions are
+%% those its process took without a mutant, as `map/0` wrote them, and 0
+%% turns off everything that follows from them.
+%%
+%% The runtime counts the work of a process in reductions, about one for each
+%% call of a function. A test that only computes takes as many on a busy
+%% machine as on an idle one, so they tell a test that never ends from one
+%% that the machine slowed down, which the clock cannot. A test that took
+%% `?WORK_TIMES` times its reductions, and `?WORK_FLOOR` at least, works
+%% without end.
+%%
+%% The clock is for a test that waits. One that is past `wait` milliseconds
+%% and has taken fewer reductions than it took alone is waiting for
+%% something, and it has run past its time. One that has taken more is still
+%% computing and may go on until `compute` milliseconds.
 run() ->
     Tests = try
         [Package | Specs] = init:get_plain_arguments(),
@@ -157,7 +175,7 @@ run() ->
         %% Before the first test, so that a test that changes the
         %% environment does not change the mutant.
         read_active_mutant(),
-        [parse_spec(Spec) || Spec <- Specs]
+        [{Spec, parse_spec(Spec)} || Spec <- Specs]
     catch
         Class:Reason:Stacktrace ->
             io:format(standard_error, "~p~n", [{Class, Reason, Stacktrace}]),
@@ -168,18 +186,38 @@ run() ->
 
 run_each([], _) ->
     erlang:halt(0);
-run_each([{M, F, Limit} | Rest], Sink) ->
-    case run_one(M, F, Limit, Sink) of
+run_each([{Spec, {M, F, Limits}} | Rest], Sink) ->
+    case run_one(M, F, Limits, Sink) of
         pass ->
             run_each(Rest, Sink);
         Stopped ->
-            io:format("~s:~s:~B~n", [M, F, Limit]),
-            erlang:halt(case Stopped of fail -> 10; timeout -> 11 end)
+            io:format("~s~n", [Spec]),
+            erlang:halt(case Stopped of
+                fail -> 10;
+                timeout -> 11;
+                endless -> 12;
+                overtime -> 13
+            end)
     end.
 
+%% The test and its limits: {Wait, Compute, Reductions}.
 parse_spec(Spec) ->
-    [M, F, Limit] = string:split(Spec, ":", all),
-    {list_to_atom(M), list_to_atom(F), list_to_integer(Limit)}.
+    [M, F, Wait, Compute, Reductions] = string:split(Spec, ":", all),
+    {list_to_atom(M), list_to_atom(F),
+     {list_to_integer(Wait), list_to_integer(Compute), list_to_integer(Reductions)}}.
+
+%% A test works without end when it took this many times the reductions it
+%% took alone.
+-define(WORK_TIMES, 100).
+
+%% And at least this many, which a loop that only counts takes in a tenth of
+%% a second and one that copies a binary in each round in four. Loading a
+%% module or filling a cache on the first call takes far fewer, so a test
+%% that is small alone does not count as endless for that.
+-define(WORK_FLOOR, 100000000).
+
+%% Milliseconds between two readings of the reductions of a test.
+-define(WORK_POLL, 10).
 
 %% Words of heap, 32 MiB on a 64-bit runtime, past which a process counts as
 %% one that took much memory. A process that grew to twice as much before it
@@ -207,9 +245,16 @@ parse_spec(Spec) ->
 %% that the tests of a fresh runtime would not find, so the answer is
 %% "metamon-resident id dirty" and the runtime halts.
 %%
-%% So it is for a test that runs past its milliseconds. A test took up to
+%% So it is for a test that waits past its milliseconds. A test took up to
 %% half as long again here as in a fresh runtime, so a fresh one could still
 %% see it end in time.
+%%
+%% A test that works without end, as `run/0` tells it, does so in a fresh
+%% runtime too when it only computes, since it takes the same reductions
+%% there. The answer is "metamon-resident id spent 12 spec" and the runtime
+%% halts, because the process of that test was killed. With 13 in place of
+%% 12 the test still computed after the milliseconds it has for that, which
+%% are so many that the half a fresh runtime is faster does not matter.
 %%
 %% Two things stay behind that the watch does not see. A process that the
 %% runtime stops for the memory it takes slows the tests after it: the same
@@ -327,9 +372,12 @@ mutant_reads({counted, Module}) ->
 serve_each([], _, Left) ->
     {Left, [<<"0">>]};
 serve_each([Spec | Rest], Sink, Left) ->
-    {M, F, Limit} = parse_spec(binary_to_list(Spec)),
+    %% A test can be slower here than in a fresh runtime, so the clock only
+    %% says that a fresh one has to run it. The reductions are the same.
+    {M, F, {Wait, _, Alone}} = parse_spec(binary_to_list(Spec)),
+    Limits = {Wait, Wait, Alone},
     Atoms = erlang:system_info(atom_count),
-    {Status, Effect} = watch_reason(M, F, Limit, Sink),
+    {Status, Effect} = watch_reason(M, F, Limits, Sink),
     Made = erlang:system_info(atom_count) =/= Atoms,
     After = case {Status, grew_large()} of
         {{fail, killed}, _} -> spent;
@@ -343,6 +391,8 @@ serve_each([Spec | Rest], Sink, Left) ->
         %% after this one would not have it. A test that fails ends the run.
         pass when Made -> dirty;
         timeout -> dirty;
+        endless -> {spent, [<<"12">>, Spec]};
+        overtime -> dirty;
         pass -> serve_each(Rest, Sink, After);
         {fail, _} -> {After, [<<"10">>, Spec]}
     end.
@@ -373,33 +423,95 @@ has_generator(M) ->
                   M:module_info(exports)).
 
 %% Run M:F() in a process of its own, as eunit does, with its output thrown
-%% away. Returns pass, fail or timeout.
-run_one(M, F, Limit, Sink) ->
-    run_one(M, F, Limit, Sink, fun() -> ok end).
-
-%% The process of the test calls Prepare before the test.
-run_one(M, F, Limit, Sink, Prepare) ->
-    case run_reason(M, F, Limit, Sink, Prepare) of
+%% away. Limits are those of `parse_spec/1`. Returns pass, fail, timeout,
+%% endless or overtime.
+run_one(M, F, Limits, Sink) ->
+    case run_reason(M, F, Limits, Sink, fun() -> ok end, fun() -> ok end) of
         {fail, _} -> fail;
         Status -> Status
     end.
 
-%% As `run_one/5`, with the reason the process of a failed test ended for:
-%% pass, {fail, Reason} or timeout.
-run_reason(M, F, Limit, Sink, Prepare) ->
+%% As `run_one/4`, with the reason the process of a failed test ended for:
+%% pass, {fail, Reason}, timeout, endless or overtime. The process of the test calls
+%% Prepare before the test and Finish after one that returned.
+run_reason(M, F, Limits, Sink, Prepare, Finish) ->
     {Pid, Ref} = spawn_monitor(fun() ->
         group_leader(Sink, self()),
         Prepare(),
         M:F(),
+        Finish(),
         exit(normal)
     end),
+    Reader = read_work(Pid, Limits),
+    Status = await(Pid, Ref, Limits, erlang:monotonic_time(millisecond), 0),
+    forget_work(Reader, Pid),
+    Status.
+
+%% Waits for the test in Pid, which Started at that reading of the clock in
+%% milliseconds and took Used reductions at the last reading of them.
+await(Pid, Ref, {Wait, Compute, Alone} = Limits, Started, Used) ->
+    Computes = Alone > 0 andalso Used >= Alone,
+    Limit = case Computes of
+        true -> max(Wait, Compute);
+        false -> Wait
+    end,
+    Left = max(0, Limit - (erlang:monotonic_time(millisecond) - Started)),
     receive
-        {'DOWN', Ref, process, Pid, normal} -> pass;
-        {'DOWN', Ref, process, Pid, Reason} -> {fail, Reason}
-    after Limit ->
-        erlang:demonitor(Ref, [flush]),
-        exit(Pid, kill),
-        timeout
+        {'DOWN', Ref, process, Pid, normal} ->
+            pass;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            {fail, Reason};
+        {metamon_work, Pid, Now} when Now > ?WORK_TIMES * Alone, Now > ?WORK_FLOOR ->
+            stop(Pid, Ref),
+            endless;
+        {metamon_work, Pid, Now} ->
+            await(Pid, Ref, Limits, Started, Now)
+    after Left ->
+        stop(Pid, Ref),
+        case Computes of
+            true -> overtime;
+            false -> timeout
+        end
+    end.
+
+stop(Pid, Ref) ->
+    erlang:demonitor(Ref, [flush]),
+    exit(Pid, kill).
+
+%% Starts a process that sends the reductions of Pid to this one every
+%% `?WORK_POLL` milliseconds, unless the limits have none to compare them
+%% with. The reading waits for the process it reads, so the process that
+%% watches the clock does not read them itself.
+read_work(_, {_, _, 0}) ->
+    none;
+read_work(Pid, _) ->
+    To = self(),
+    spawn_monitor(fun() -> read_work_loop(Pid, To) end).
+
+read_work_loop(Pid, To) ->
+    receive after ?WORK_POLL -> ok end,
+    case erlang:process_info(Pid, reductions) of
+        {reductions, Used} ->
+            To ! {metamon_work, Pid, Used},
+            read_work_loop(Pid, To);
+        undefined ->
+            ok
+    end.
+
+%% Ends the process of `read_work/2` and drops what it sent, so that a
+%% runtime that runs many tests keeps none of it.
+forget_work(none, _) ->
+    ok;
+forget_work({Reader, Ref}, Pid) ->
+    exit(Reader, kill),
+    receive {'DOWN', Ref, process, Reader, _} -> ok end,
+    drop_work(Pid).
+
+drop_work(Pid) ->
+    receive
+        {metamon_work, Pid, _} -> drop_work(Pid)
+    after 0 ->
+        ok
     end.
 
 %% The result of `run_one/4`, and what the test did apart from computing:
@@ -409,18 +521,34 @@ run_reason(M, F, Limit, Sink, Prepare) ->
 %% setenv  it changed them
 %% open    it could read or change something outside its own process, or got
 %%         a value that differs between runs
-watch_one(M, F, Limit, Sink) ->
-    case watch_reason(M, F, Limit, Sink) of
-        {{fail, _}, Effect} -> {fail, Effect};
-        Watched -> Watched
+%%
+%% With the reductions the process of a test that passed took, and 0 for any
+%% other. The process reads them itself, after the test, when nothing it
+%% does is watched any more.
+watch_work(M, F, Limits, Sink) ->
+    To = self(),
+    Tag = make_ref(),
+    Watched = watch_reason(M, F, Limits, Sink, fun() ->
+        erlang:trace(self(), false, [call, send, procs]),
+        {reductions, Work} = erlang:process_info(self(), reductions),
+        To ! {Tag, Work}
+    end),
+    Work = receive {Tag, Taken} -> Taken after 0 -> 0 end,
+    case Watched of
+        {pass, Effect} -> {pass, Effect, Work};
+        {{fail, _}, Effect} -> {fail, Effect, 0};
+        {Status, Effect} -> {Status, Effect, 0}
     end.
 
-%% As `watch_one/4`, with the result of `run_reason/5`.
-watch_reason(M, F, Limit, Sink) ->
+%% As `watch_work/4`, with the result of `run_reason/6` and no reductions.
+watch_reason(M, F, Limits, Sink) ->
+    watch_reason(M, F, Limits, Sink, fun() -> ok end).
+
+watch_reason(M, F, Limits, Sink, Finish) ->
     Watcher = spawn_link(fun() -> watch(Sink, closed) end),
-    Status = run_reason(M, F, Limit, Sink, fun() ->
+    Status = run_reason(M, F, Limits, Sink, fun() ->
         erlang:trace(self(), true, [call, send, procs, {tracer, Watcher}])
-    end),
+    end, Finish),
     Ref = erlang:trace_delivered(all),
     receive {trace_delivered, all, Ref} -> ok end,
     Watcher ! {effect, self()},

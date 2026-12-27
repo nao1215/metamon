@@ -602,7 +602,6 @@ fn run_all(
   let runner =
     Runner(
       timeout_command:,
-      clean:,
       timeout:,
       mapping:,
       built:,
@@ -656,16 +655,14 @@ fn run_mutants(
   |> list.sort(fn(left, right) { compare_rows(left.row, right.row) })
 }
 
-/// What every mutant of a run shares: the timeout command, the milliseconds
-/// the whole suite took without a mutant and the seconds it may take with
-/// one, the tests each line runs, the numbers of the mutants built into the
+/// What every mutant of a run shares: the timeout command, the seconds the
+/// whole suite may take with a mutant, the tests each line runs, the numbers of the mutants built into the
 /// copies, whether the progress is drawn as dots, where the tests of a
 /// built-in mutant run, and whether every run of tests is kept for
 /// `Decision`. A run of many mutants would fill the memory with them.
 type Runner {
   Runner(
     timeout_command: String,
-    clean: Int,
     timeout: Int,
     mapping: Option(Mapping),
     built: Set(Int),
@@ -721,6 +718,9 @@ type Covered {
   Passed
   /// This one ran past its time.
   Slow(TestCase)
+  /// This one did a hundred times the work it does alone and did not end,
+  /// or computed for as long as a test may.
+  Endless(TestCase)
   /// Only the whole suite can tell.
   Undecided
 }
@@ -1410,7 +1410,7 @@ fn mutant_status(
   runner: Runner,
   active: Option(Int),
 ) -> #(Status, Evidence, #(List(TestRun), List(TestRun))) {
-  let Runner(timeout_command:, clean:, timeout:, mapping:, ..) = runner
+  let Runner(timeout_command:, timeout:, mapping:, ..) = runner
   let environment = case active {
     Some(number) -> [#(schema.variable, int.to_string(number))]
     None -> []
@@ -1432,7 +1432,6 @@ fn mutant_status(
         decide(
           covering,
           deciding,
-          clean:,
           timeout:,
           started: monotonic_milliseconds(),
           actions: Actions(
@@ -1554,7 +1553,7 @@ pub type Actions {
   Actions(
     /// Compiles the copy, or gives the status of a mutant that stops there.
     build: fn() -> Result(Nil, Status),
-    /// Runs tests until one fails or takes too long.
+    /// Runs tests until one fails, takes too long or works without end.
     run: fn(List(TestCase)) -> Ran,
     /// Runs one test for as long as `test_map.endless_run` gives it.
     run_long: fn(TestCase) -> Ran,
@@ -1566,13 +1565,15 @@ pub type Actions {
 
 /// Runs the tests in `covering`, which reach the mutant, and when they let it
 /// live those in `deciding`, which enter its function or are open. When those
-/// cannot tell, the whole suite decides. The suite takes `clean` milliseconds
-/// without a mutant and may take `timeout` seconds with one, and this mutant
-/// `started` at that reading of the clock.
+/// cannot tell, the whole suite decides. The suite may take `timeout` seconds
+/// with a mutant, and this mutant `started` at that reading of the clock.
+///
+/// A mutant with a test that never ends has timed out. The whole suite would
+/// wait for that test until eunit stops it or until its own time is over, so
+/// no run of the suite is needed to say so.
 pub fn decide(
   covering: List(TestCase),
   deciding: Option(Deciding),
-  clean clean: Int,
   timeout timeout: Int,
   started started: Int,
   actions actions: Actions,
@@ -1582,8 +1583,7 @@ pub fn decide(
     _, _ ->
       case actions.build() {
         Error(status) -> #(status, ByCovering)
-        Ok(Nil) ->
-          decide_built(covering, deciding, clean, timeout, started, actions)
+        Ok(Nil) -> decide_built(covering, deciding, timeout, started, actions)
       }
   }
 }
@@ -1591,7 +1591,6 @@ pub fn decide(
 fn decide_built(
   covering: List(TestCase),
   deciding: Option(Deciding),
-  clean: Int,
   timeout: Int,
   started: Int,
   actions: Actions,
@@ -1599,34 +1598,31 @@ fn decide_built(
   let suite = fn() { #(actions.whole(), BySuite) }
   case run_confirmed(covering, deciding, actions), deciding {
     Decided(status), _ -> #(status, ByCovering)
+    Endless(_), _ -> #(TimedOut, ByEndless)
     Passed, Some(deciding) ->
       case run_deciding(deciding, started, timeout, actions) {
+        Some(TimedOut) -> #(TimedOut, ByEndless)
         Some(status) -> #(status, ByDeciding)
         None -> suite()
       }
     Slow(slow), Some(_) ->
-      case ends_the_suite(slow, clean, timeout, actions) {
-        True -> #(Killed, ByEndless)
+      case never_ends(slow, actions) {
+        True -> #(TimedOut, ByEndless)
         False -> suite()
       }
     Passed, None | Slow(_), None | Undecided, _ -> suite()
   }
 }
 
-/// Whether the whole suite would fail because `slow` never ends.
-fn ends_the_suite(
-  slow: TestCase,
-  clean: Int,
-  timeout: Int,
-  actions: Actions,
-) -> Bool {
-  case waits_for_a_test(clean, timeout) {
-    False -> False
-    True ->
-      case actions.run_long(slow) {
-        Ok(#(11, _)) -> True
-        _ -> False
-      }
+/// Whether `slow`, which waited past its time among other tests, does not
+/// end alone either in the time `test_map.endless_run` gives it. The run has
+/// to name that test on its last line.
+fn never_ends(slow: TestCase, actions: Actions) -> Bool {
+  let #(argument, _) = test_map.endless_run(slow)
+  case actions.run_long(slow) {
+    Ok(#(11, output)) | Ok(#(12, output)) | Ok(#(13, output)) ->
+      last_line(output) == Ok(argument)
+    _ -> False
   }
 }
 
@@ -1634,8 +1630,10 @@ fn ends_the_suite(
 /// in a fresh `erl`, so that a test that only fails after the others, or
 /// because another copy of the project uses the same file, does not kill the
 /// mutant; the mutant is killed when it fails both times. A test that is not
-/// open fails alone too. A test that ran past its time only says that the
-/// mutant is slower.
+/// open fails alone too. So it is for a test that did a hundred times its
+/// work without ending, or that still computed after a hundred times its
+/// time: one that is not open does the same work in every run. A test that
+/// waited past its time only says that the mutant is slower.
 fn run_confirmed(
   tests: List(TestCase),
   deciding: Option(Deciding),
@@ -1650,31 +1648,53 @@ fn run_confirmed(
       None -> False
     }
   }
+  // What the test that stopped the run with `status` says when it stops a
+  // run alone as well.
+  let confirmed = fn(status, output, covered) {
+    case failed_for(output) {
+      Error(Nil) -> Undecided
+      Ok(failed) ->
+        case is_closed(failed) {
+          True -> covered(failed)
+          False ->
+            case stops_alone(failed, status, actions) {
+              True -> covered(failed)
+              False -> Undecided
+            }
+        }
+    }
+  }
   case actions.run(tests) {
     Ok(#(0, _)) -> Passed
     Ok(#(11, output)) ->
       failed_for(output) |> result.map(Slow) |> result.unwrap(Undecided)
-    Ok(#(10, output)) ->
-      case failed_for(output) {
-        Error(Nil) -> Undecided
-        Ok(failed) ->
-          case is_closed(failed) {
-            True -> Decided(Killed)
-            False ->
-              case actions.run([failed]) {
-                Ok(#(10, _)) -> Decided(Killed)
-                _ -> Undecided
-              }
-          }
-      }
+    Ok(#(10, output)) -> confirmed(10, output, fn(_) { Decided(Killed) })
+    Ok(#(12, output)) -> confirmed(12, output, Endless)
+    Ok(#(13, output)) -> confirmed(13, output, Endless)
     _ -> Undecided
+  }
+}
+
+/// Whether `failed`, which stopped a run with `status`, stops a run alone the
+/// same way. A test that works without end can reach its reductions first in
+/// one run and its time first in another.
+fn stops_alone(failed: TestCase, status: Int, actions: Actions) -> Bool {
+  case actions.run([failed]) {
+    Ok(#(again, output)) ->
+      failed_test(output, [failed]) == Some(failed)
+      && case status, again {
+        12, 13 | 13, 12 -> True
+        _, _ -> status == again
+      }
+    Error(Nil) -> False
   }
 }
 
 /// Runs the tests that stand in for the whole suite, and for each retry the
 /// open ones, since the result of the others cannot change. `None` when they
-/// did not decide, or when the tests of this mutant, which `started`, took so
-/// long that the whole suite could run out of time.
+/// did not decide, or when they let the mutant live but its tests, which
+/// `started`, took so long that the whole suite could run out of time. A test
+/// that does not end says `TimedOut`.
 fn run_deciding(
   deciding: Deciding,
   started: Int,
@@ -1685,13 +1705,20 @@ fn run_deciding(
     case run_confirmed(tests, Some(deciding), actions) {
       Passed -> Some(Lived)
       Decided(status) -> Some(status)
-      Slow(_) | Undecided -> None
+      Endless(_) -> Some(TimedOut)
+      Slow(slow) ->
+        case never_ends(slow, actions) {
+          True -> Some(TimedOut)
+          False -> None
+        }
+      Undecided -> None
     }
   }
   use status <- option.then(run(deciding.first))
-  case fits_the_suite(actions.now() - started, timeout) {
-    False -> None
-    True ->
+  case status == Lived, fits_the_suite(actions.now() - started, timeout) {
+    False, _ -> Some(status)
+    True, False -> None
+    True, True ->
       list.repeat(deciding.again, retries)
       |> list.fold(Some(status), fn(status, tests) {
         case status {
@@ -1700,14 +1727,6 @@ fn run_deciding(
         }
       })
   }
-}
-
-/// Whether a suite that takes `clean` milliseconds without a mutant has time
-/// for one test that never ends, with three seconds to spare, before its
-/// `timeout` in seconds is over. eunit stops the test after 50 seconds and
-/// leaves out the tests after it, so such a suite fails.
-pub fn waits_for_a_test(clean: Int, timeout: Int) -> Bool {
-  clean + 53_000 <= timeout * 1000
 }
 
 /// Whether the whole suite would end in time with a mutant whose tests took
@@ -1844,18 +1863,21 @@ fn run_metamon_tests(
 /// The test `metamon_tests:run/0` names on the last line of its output when
 /// one fails.
 pub fn failed_test(output: String, tests: List(TestCase)) -> Option(TestCase) {
-  let last =
-    string.split(output, "\n")
-    |> list.map(string.trim)
-    |> list.filter(fn(line) { line != "" })
-    |> list.last
   {
-    use line <- result.try(last)
+    use line <- result.try(last_line(output))
     list.find(tests, fn(test_case) {
       test_map.run_arguments([test_case]) == [line]
     })
   }
   |> option.from_result
+}
+
+/// The last line of `output` that is not empty.
+fn last_line(output: String) -> Result(String, Nil) {
+  string.split(output, "\n")
+  |> list.map(string.trim)
+  |> list.filter(fn(line) { line != "" })
+  |> list.last
 }
 
 fn row_line(row: Row) -> String {

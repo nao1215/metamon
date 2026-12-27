@@ -11,7 +11,7 @@ import gleam/list
 import gleam/string
 import metamon/internal/mutation.{
   type TestRun, Baseline, Both, Coverage, DocCheck, FreshOnly, Gate, Kept,
-  Killed, ListMutants, Lived, Merge, Part, Run, Whole,
+  Killed, ListMutants, Lived, Merge, Part, Run, TimedOut, Whole,
 }
 import metamon/internal/schema
 import simplifile
@@ -66,10 +66,10 @@ pub fn steady(value: Int) -> Int {
 "
 
 /// A function for the end of `subject`, and its test. A mutant that never
-/// ends is killed after ten seconds when the compiler keeps the lines of
-/// the source, as Gleam 1.19 and later do. Otherwise the whole suite decides
-/// and waits 50 seconds for the test, so the project has this function only
-/// with such a compiler.
+/// ends has timed out as soon as its test took a hundred million reductions,
+/// when the compiler keeps the lines of the source, as Gleam 1.19 and later
+/// do. Otherwise the whole suite decides and waits 50 seconds for the test,
+/// so the project has this function only with such a compiler.
 const endless_subject: String =
   "
 /// With `-` as `+` this never ends.
@@ -203,7 +203,7 @@ fn expected(exact: Bool) -> List(#(String, mutation.Status)) {
   ]
   case exact {
     True ->
-      list.append(always, [#("count_down", Killed), #("count_down", Killed)])
+      list.append(always, [#("count_down", Killed), #("count_down", TimedOut)])
     False -> always
   }
 }
@@ -251,9 +251,9 @@ fn compare_ways(exact: Bool) -> Nil {
   let assert [#(0, FreshOnly), ..] = resident("steady")
   assert list.all(resident("steady"), fn(run) { run == #(0, FreshOnly) })
   // These come after `steady`, so another resident runtime answers for the
-  // test that fails. The test that runs past its time could end in time in
-  // a fresh runtime, which is a little faster, so a fresh one runs it.
-  assert resident("count_down") == [#(10, Kept), #(11, FreshOnly)]
+  // test that fails. The test that works without end takes the same
+  // reductions in a fresh runtime, so the resident one answers for it too.
+  assert resident("count_down") == [#(10, Kept), #(12, Kept)]
 }
 
 /// What the resident runtime does with code that a fresh runtime could
@@ -262,13 +262,16 @@ fn compare_ways(exact: Bool) -> Nil {
 /// whether the runtime stays for the next request.
 fn resident_cases() -> Nil {
   let passed = Ok(#(0, ""))
-  let run = fn(name) { "resident_case_test:" <> name <> ":20000" }
+  let run = fn(name) { "resident_case_test:" <> name <> ":20000:20000:0" }
+  // A test that took 50 reductions alone, which may wait for 300
+  // milliseconds and compute for 20 seconds.
+  let measured = fn(name) { "resident_case_test:" <> name <> ":300:20000:50" }
   let stopped = fn(status, name) { Ok(#(status, run(name) <> "\n")) }
   let tests =
     "-module(resident_case_test).
 -export([passes_test/0, makes_an_atom_test/0, finds_no_atom_test/0,
          writes_a_term_test/0, finds_no_term_test/0, grows_test/0,
-         never_ends_test/0]).
+         never_ends_test/0, waits_test/0, counts_test/0, copies_test/0]).
 
 passes_test() -> ok.
 
@@ -293,6 +296,20 @@ grows_test() -> grow([]).
 grow(List) -> grow([List, List | List]).
 
 never_ends_test() -> never_ends_test().
+
+waits_test() -> receive after infinity -> ok end.
+
+%% More than the 50 reductions of `measured`, and then longer than its 300
+%% milliseconds.
+counts_test() -> count(1000), receive after 400 -> ok end.
+
+%% Few reductions for the time it takes, so the time is over first.
+copies_test() -> copy(binary:copy(<<0>>, 1000000)).
+
+copy(Binary) -> copy(binary:copy(Binary)).
+
+count(0) -> ok;
+count(Left) -> count(Left - 1).
 "
   let cache =
     "-module(resident_case_cache).
@@ -344,7 +361,40 @@ read() -> persistent_term:get(resident_case_cache).
   // A test that runs past its time here could end in time in a fresh
   // runtime, so a fresh one has to say.
   assert resident_answers(only_tests, [
-      #(1, [run("passes_test"), "resident_case_test:never_ends_test:300"]),
+      #(1, [run("passes_test"), "resident_case_test:never_ends_test:300:300:0"]),
+      #(2, [run("passes_test")]),
+    ])
+    == [#(Error(Nil), False), #(passed, True)]
+  // So it is for a test that waits, whatever it took alone.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), measured("waits_test")]),
+      #(2, [run("passes_test")]),
+    ])
+    == [#(Error(Nil), False), #(passed, True)]
+  // A test that works without end takes the same reductions in a fresh
+  // runtime, so the answer stands. Its process was killed, so the runtime
+  // ends.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), measured("never_ends_test")]),
+      #(2, [run("passes_test")]),
+    ])
+    == [
+      #(Ok(#(12, measured("never_ends_test") <> "\n")), False),
+      #(passed, True),
+    ]
+  // A test that still computes when its time is over, here 100 milliseconds,
+  // could end in time in a fresh runtime. It takes a hundred million
+  // reductions in about a second.
+  let copies = "resident_case_test:copies_test:100:300:50"
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), copies]),
+      #(2, [run("passes_test")]),
+    ])
+    == [#(Error(Nil), False), #(passed, True)]
+  // So could one that would end. It is not endless before it took a hundred
+  // million reductions.
+  assert resident_answers(only_tests, [
+      #(1, [run("passes_test"), measured("counts_test")]),
       #(2, [run("passes_test")]),
     ])
     == [#(Error(Nil), False), #(passed, True)]
@@ -379,7 +429,7 @@ fn run_and_record(exact: Bool) -> Nil {
   assert mutation.execute(DocCheck) == Ok(0)
   let assert Ok(text) = simplifile.read("doc/testing.md")
   let counts = case exact {
-    True -> "8 | 3 | 0 | 72.7%"
+    True -> "7 | 3 | 1 | 72.7%"
     False -> "6 | 3 | 0 | 66.7%"
   }
   assert text == "# Testing
