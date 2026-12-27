@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-28
+
 ### Changed
 
 - `gleam run -m metamon/mutation -- run` tells a test that never ends by the work it does. While it maps the tests, `run` records how many reductions each one takes, which is how the Erlang runtime counts the work of a process. With a mutant, a test that has taken a hundred times its reductions, and at least a hundred million, is stopped, which a loop reaches in a tenth of a second to a few seconds. The count does not depend on how busy the machine is. Before, `run` waited for a clock. It waited twice for four times the time of the test and at least two seconds, then once more for a hundred times its time and at least ten seconds. A test that waits for a message or a timer is still stopped that way. With 2 workers, the 209 mutants of multipartkit took 114 seconds instead of 198.
